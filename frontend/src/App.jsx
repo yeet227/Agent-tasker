@@ -1,0 +1,470 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  Bot,
+  CheckCircle2,
+  Cpu,
+  GitBranch,
+  Layers,
+  Lock,
+  Play,
+  ShieldCheck,
+  Terminal,
+  AlertTriangle,
+} from "lucide-react";
+import LinkGraphCanvas from "./components/LinkGraphCanvas";
+import HITLQueuePanel from "./components/HITLQueuePanel";
+import SystemInspectorPanel from "./components/SystemInspectorPanel";
+import LiveLogsPanel from "./components/LiveLogsPanel";
+
+const PRESET_GOALS = [
+  {
+    label: "Windows 11 Driver & Winget Audit + Stage Updates",
+    goal: "Audit Windows 11 system health, outdated winget packages, and PnP device drivers, and stage recommended updates for approval.",
+  },
+  {
+    label: "Research MCP & Map Domain Links",
+    goal: "Research Model Context Protocol architecture and map links on https://example.com",
+  },
+  {
+    label: "Test Adaptive Fallback on Dead Link",
+    goal: "Research https://httpbin.org/status/404 and recover cleanly with legitimate fallback documentation.",
+  },
+];
+
+const STATUS_CHIP = {
+  COMPLETED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  RUNNING: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  WAITING_APPROVAL: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  BLOCKED: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+  FAILED: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+  PENDING: "bg-slate-700/40 text-slate-300 border-slate-600",
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState("workers");
+  const [goalInput, setGoalInput] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [statusData, setStatusData] = useState(null);
+  const [tasks, setTasks] = useState([]);
+  const [workers, setWorkers] = useState([]);
+  const [logs, setLogs] = useState([]);
+  const [graphs, setGraphs] = useState([]);
+  const [hitlItems, setHitlItems] = useState([]);
+  const [systemData, setSystemData] = useState(null);
+  const [inspectorLoading, setInspectorLoading] = useState(false);
+  const [crawling, setCrawling] = useState(false);
+  const [busyHitlId, setBusyHitlId] = useState(null);
+  const [banner, setBanner] = useState(null);
+
+  const fetchAll = useCallback(async () => {
+    try {
+      const [sRes, tRes, wRes, lRes, gRes, hRes] = await Promise.all([
+        fetch("/api/status"),
+        fetch("/api/tasks"),
+        fetch("/api/workers"),
+        fetch("/api/logs?limit=120"),
+        fetch("/api/link-graphs"),
+        fetch("/api/hitl"),
+      ]);
+      if (sRes.ok) setStatusData(await sRes.json());
+      if (tRes.ok) setTasks(await tRes.json());
+      if (wRes.ok) setWorkers(await wRes.json());
+      if (lRes.ok) setLogs(await lRes.json());
+      if (gRes.ok) setGraphs(await gRes.json());
+      if (hRes.ok) setHitlItems(await hRes.json());
+    } catch {
+      // ignore transient polling failure
+    }
+  }, []);
+
+  const fetchSystemInspector = useCallback(async () => {
+    setInspectorLoading(true);
+    try {
+      const res = await fetch("/api/system-inspector");
+      if (res.ok) setSystemData(await res.json());
+    } finally {
+      setInspectorLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAll();
+    fetchSystemInspector();
+    const timer = setInterval(fetchAll, 2500);
+    return () => clearInterval(timer);
+  }, [fetchAll, fetchSystemInspector]);
+
+  const handleAssignTask = async (e) => {
+    e.preventDefault();
+    if (!goalInput.trim() || submitting) return;
+    setSubmitting(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal: goalInput.trim(), wait_for_completion: true }),
+      });
+      const data = await res.json();
+      if (data.status === "BLOCKED") {
+        setBanner({
+          type: "error",
+          text: `Blocked by Ethical Guardrail: ${data.summary?.reason || "Prohibited action"}`,
+        });
+      } else if (data.status === "WAITING_APPROVAL") {
+        setBanner({
+          type: "warning",
+          text: "Task paused at HITL Gate — review pending mutations in the HITL Approval Queue.",
+        });
+      } else {
+        setBanner({
+          type: "success",
+          text: `Task completed (${data.subtasks?.length || 0} parallel workers aggregated).`,
+        });
+      }
+      setGoalInput("");
+      await fetchAll();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleApproveHitl = async (id) => {
+    setBusyHitlId(id);
+    try {
+      await fetch(`/api/hitl/${id}/approve`, { method: "POST" });
+      await fetchAll();
+    } finally {
+      setBusyHitlId(null);
+    }
+  };
+
+  const handleRejectHitl = async (id) => {
+    setBusyHitlId(id);
+    try {
+      await fetch(`/api/hitl/${id}/reject`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Rejected by user from Web UI" }),
+      });
+      await fetchAll();
+    } finally {
+      setBusyHitlId(null);
+    }
+  };
+
+  const handleStageMutation = async (toolName, args) => {
+    await fetch("/api/system-inspector/stage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tool_name: toolName, arguments: args }),
+    });
+    await fetchAll();
+    setActiveTab("hitl");
+    setBanner({
+      type: "warning",
+      text: "Mutation staged in HITL Approval Queue. Explicit click required before execution.",
+    });
+  };
+
+  const handleCrawl = async (url) => {
+    setCrawling(true);
+    try {
+      await fetch("/api/link-graphs/crawl", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url, max_pages: 3 }),
+      });
+      await fetchAll();
+    } finally {
+      setCrawling(false);
+    }
+  };
+
+  const pendingHitlCount = hitlItems.filter((h) => h.status === "PENDING_APPROVAL").length;
+  const activeWorkersCount = workers.filter((w) => w.status === "RUNNING").length;
+  const latestTask = tasks[0] || null;
+
+  return (
+    <div className="min-h-screen bg-[#090d16] text-slate-100">
+      {/* Top Operator Bar */}
+      <header className="sticky top-0 z-20 border-b border-slate-800/90 bg-[#0b101b]/95 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-3.5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-400">
+              <Bot className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold tracking-tight text-slate-100">
+                Agent-Tasker <span className="font-mono text-xs font-medium text-sky-400">v1.0</span>
+              </h1>
+              <p className="text-xs text-slate-400">
+                Windows 11 Local-First Supervisor–Worker Console · LangGraph + MCP
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-slate-300">
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              <span>
+                {statusData?.llm?.provider || "ollama"} ({statusData?.llm?.model || "local"})
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-slate-300">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              <span>
+                1 req / {statusData?.guardrails?.per_domain_rate_limit_seconds ?? 2}s · robots.txt
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab("hitl")}
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono font-semibold transition ${
+                pendingHitlCount > 0
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                  : "border-slate-800 bg-slate-900 text-slate-300"
+              }`}
+            >
+              <Lock className="h-3.5 w-3.5" />
+              <span>HITL Queue: {pendingHitlCount}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
+        {/* Natural Language Command Center */}
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <form onSubmit={handleAssignTask} className="flex flex-col gap-3 sm:flex-row">
+            <div className="relative flex-1">
+              <Terminal className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-sky-400" />
+              <input
+                id="task-goal-input"
+                type="text"
+                value={goalInput}
+                onChange={(e) => setGoalInput(e.target.value)}
+                placeholder="Assign an open-ended goal in plain English (e.g., Audit Windows 11 drivers and map https://example.com)..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-4 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+            <button
+              id="submit-task-btn"
+              type="submit"
+              disabled={submitting || !goalInput.trim()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+            >
+              <Play className="h-4 w-4" />
+              {submitting ? "Orchestrating..." : "Dispatch Supervisor"}
+            </button>
+          </form>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-medium text-slate-500">Quick Missions:</span>
+            {PRESET_GOALS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => setGoalInput(preset.goal)}
+                className="rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          {banner && (
+            <div
+              className={`mt-3 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+                banner.type === "error"
+                  ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  : banner.type === "warning"
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                  : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+              }`}
+            >
+              {banner.type === "success" ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+              )}
+              <span>{banner.text}</span>
+            </div>
+          )}
+        </section>
+
+        {/* Navigation Tabs */}
+        <nav className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
+          {[
+            { id: "workers", label: "Active Workers & Reports", icon: Layers, count: workers.length },
+            { id: "hitl", label: "HITL Approval Queue", icon: Lock, count: pendingHitlCount },
+            { id: "graph", label: "Link-Graph View", icon: GitBranch, count: graphs.length },
+            { id: "inspector", label: "Windows 11 Inspector", icon: Cpu },
+            { id: "logs", label: "Live Logs", icon: Activity, count: logs.length },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                id={`tab-${tab.id}`}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition ${
+                  active
+                    ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                    : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+                {typeof tab.count === "number" && (
+                  <span className="rounded bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Tab Views */}
+        {activeTab === "workers" && (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            {/* Active & Recent Worker Pool */}
+            <div className="lg:col-span-2 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Worker Swarm ({activeWorkersCount} running / cap{" "}
+                  {statusData?.max_concurrent_workers ?? 4})
+                </h2>
+              </div>
+
+              {workers.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center text-sm text-slate-400">
+                  No subtasks dispatched yet. Enter a plain-English goal above to spawn parallel workers.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {workers.slice(0, 12).map((w) => (
+                    <div
+                      key={w.id}
+                      className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                              STATUS_CHIP[w.status] || STATUS_CHIP.PENDING
+                            }`}
+                          >
+                            {w.status}
+                          </span>
+                          <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-sky-300">
+                            {w.worker_type}
+                          </span>
+                          {w.fallback_attempts > 0 && (
+                            <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
+                              Adaptive Fallback ({w.fallback_attempts})
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {w.assigned_worker_id}
+                        </span>
+                      </div>
+
+                      <div className="mt-2 text-sm font-medium text-slate-100">{w.title}</div>
+                      {w.result?.output?.summary && (
+                        <p className="mt-1.5 whitespace-pre-wrap text-xs text-slate-400 line-clamp-4">
+                          {w.result.output.summary}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Latest Aggregated Supervisor Report */}
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 h-fit">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Supervisor Task Feed
+                </h2>
+                {latestTask && (
+                  <span
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      STATUS_CHIP[latestTask.status] || STATUS_CHIP.PENDING
+                    }`}
+                  >
+                    {latestTask.status}
+                  </span>
+                )}
+              </div>
+
+              {tasks.length === 0 ? (
+                <p className="text-xs text-slate-500">Waiting for your first task...</p>
+              ) : (
+                <div className="space-y-3">
+                  <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                    <div className="text-[11px] text-slate-500">Latest Goal</div>
+                    <div className="mt-1 text-xs font-medium text-slate-200">
+                      {latestTask.goal}
+                    </div>
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-300 whitespace-pre-wrap">
+                    {latestTask.summary?.report_markdown || "Executing subtasks..."}
+                  </div>
+
+                  {latestTask.summary?.sources?.length > 0 && (
+                    <div>
+                      <div className="mb-1 text-[11px] font-semibold text-slate-400">
+                        Verified Sources
+                      </div>
+                      <ul className="space-y-1 font-mono text-[11px] text-sky-400">
+                        {latestTask.summary.sources.map((src) => (
+                          <li key={src} className="truncate">
+                            <a href={src} target="_blank" rel="noreferrer" className="hover:underline">
+                              {src}
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "hitl" && (
+          <HITLQueuePanel
+            items={hitlItems}
+            onApprove={handleApproveHitl}
+            onReject={handleRejectHitl}
+            busyId={busyHitlId}
+          />
+        )}
+
+        {activeTab === "graph" && (
+          <LinkGraphCanvas graphs={graphs} onCrawl={handleCrawl} crawling={crawling} />
+        )}
+
+        {activeTab === "inspector" && (
+          <SystemInspectorPanel
+            data={systemData}
+            loading={inspectorLoading}
+            onRefresh={fetchSystemInspector}
+            onStageMutation={handleStageMutation}
+          />
+        )}
+
+        {activeTab === "logs" && <LiveLogsPanel logs={logs} />}
+      </main>
+    </div>
+  );
+}
