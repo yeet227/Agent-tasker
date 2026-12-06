@@ -395,6 +395,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def get_models_catalog() -> dict[str, Any]:
         return await orchestrator.model_manager.get_catalog_with_status()
 
+    @app.get("/api/models/plan")
+    async def get_models_plan(tier: str = "auto", mode: str = "pack") -> dict[str, Any]:
+        hw = orchestrator.model_manager.detect_hardware_profile()
+        plan = orchestrator.model_manager.build_install_plan(tier=tier, mode=mode, hardware=hw)
+        return {"hardware": hw, "plan": plan}
+
     @app.post("/api/models/auto-install")
     async def auto_install_models(payload: AutoInstallModelsRequest) -> dict[str, Any]:
         return await orchestrator.model_manager.install_tier_pack(

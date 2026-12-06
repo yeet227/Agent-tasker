@@ -10,7 +10,9 @@ const SIZE_BADGE = {
 
 export default function ModelHubPanel({
   modelCatalog,
+  previewPlan,
   busyModel,
+  onPreviewPlan,
   onAutoInstall,
   onPullModel,
   onSelectModels,
@@ -37,6 +39,7 @@ export default function ModelHubPanel({
   } = modelCatalog;
 
   const FormIcon = hardware?.is_laptop ? Laptop : Monitor;
+  const activePlan = previewPlan || recommended_plan;
 
   return (
     <div className="space-y-4">
@@ -133,7 +136,7 @@ export default function ModelHubPanel({
                 id="preview-models-btn"
                 type="button"
                 disabled={Boolean(busyModel)}
-                onClick={() => onAutoInstall(selectedTier, installMode, true)}
+                onClick={() => onPreviewPlan(selectedTier, installMode)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
@@ -152,16 +155,25 @@ export default function ModelHubPanel({
               </button>
             </div>
 
-            {recommended_plan && (
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+            {activePlan && (
+              <div
+                id="model-plan-preview"
+                className="flex flex-wrap items-center gap-2 rounded border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-300"
+              >
                 <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-                <span>Auto Plan ({recommended_plan.resolved_tier}):</span>
-                {recommended_plan.models_to_install?.map((m) => (
-                  <span key={m} className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
+                <span>
+                  {previewPlan ? "Preview Plan" : "Auto Plan"} ({activePlan.resolved_tier} ·{" "}
+                  {activePlan.mode}):
+                </span>
+                {activePlan.models_to_install?.map((m) => (
+                  <span key={m} className="rounded bg-slate-800 px-1.5 py-0.5 text-sky-200">
                     {m}
                   </span>
                 ))}
-                <span>(~{recommended_plan.total_download_gb} GB)</span>
+                <span className="text-slate-400">
+                  (~{activePlan.total_download_gb} GB · Primary={activePlan.primary_model} · Fast=
+                  {activePlan.fast_model})
+                </span>
               </div>
             )}
           </div>

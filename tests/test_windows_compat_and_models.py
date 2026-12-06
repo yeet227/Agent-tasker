@@ -273,6 +273,11 @@ def test_models_api_endpoints(tmp_path) -> None:
         assert cat_res.status_code == 200
         assert len(cat_res.json()["catalog"]) >= 10
 
+        plan_res = client.get("/api/models/plan?tier=desktop&mode=pack")
+        assert plan_res.status_code == 200
+        assert plan_res.json()["plan"]["resolved_tier"] == "desktop"
+        assert plan_res.json()["plan"]["primary_model"] == "llama3.1:8b"
+
         dry_res = client.post(
             "/api/models/auto-install",
             json={"tier": "laptop", "mode": "pack", "dry_run": True, "update_env": False},

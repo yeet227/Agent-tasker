@@ -60,6 +60,7 @@ export default function App() {
   const [restorePoints, setRestorePoints] = useState([]);
   const [systemData, setSystemData] = useState(null);
   const [modelCatalog, setModelCatalog] = useState(null);
+  const [previewPlan, setPreviewPlan] = useState(null);
   const [busyModel, setBusyModel] = useState(null);
   const [kgSearchResults, setKgSearchResults] = useState([]);
   const [kgOverview, setKgOverview] = useState(null);
@@ -280,6 +281,32 @@ export default function App() {
     await fetchAll();
   };
 
+  const handlePreviewPlan = async (tier, mode) => {
+    setBusyModel("__preview__");
+    try {
+      const res = await fetch(
+        `/api/models/plan?tier=${encodeURIComponent(tier)}&mode=${encodeURIComponent(mode)}`
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} loading model install plan`);
+      }
+      const data = await res.json();
+      setPreviewPlan(data.plan);
+      const models = (data.plan?.models_to_install || []).join(", ");
+      setBanner({
+        type: "warning",
+        text: `Dry-Run Plan (${data.plan?.resolved_tier}): ${models} (~${data.plan?.total_download_gb} GB)`,
+      });
+    } catch (err) {
+      setBanner({
+        type: "error",
+        text: `Failed to preview model plan: ${err.message}`,
+      });
+    } finally {
+      setBusyModel(null);
+    }
+  };
+
   const handleAutoInstallModels = async (tier, mode, dryRun) => {
     setBusyModel("__pack__");
     try {
@@ -288,7 +315,11 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ tier, mode, dry_run: dryRun, update_env: !dryRun }),
       });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} provisioning model pack`);
+      }
       const data = await res.json();
+      setPreviewPlan(data.plan);
       const models = (data.plan?.models_to_install || []).join(", ");
       setBanner({
         type: dryRun ? "warning" : "success",
@@ -297,6 +328,11 @@ export default function App() {
           : `Model Pack Provisioned (${data.plan?.resolved_tier}): Primary=${data.active_primary_model}, Fast=${data.active_fast_model}`,
       });
       await fetchAll();
+    } catch (err) {
+      setBanner({
+        type: "error",
+        text: `Model provisioning request failed: ${err.message}`,
+      });
     } finally {
       setBusyModel(null);
     }
@@ -310,32 +346,72 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model_name: modelName, dry_run: false }),
       });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} pulling model ${modelName}`);
+      }
       const data = await res.json();
       setBanner({
         type: data.status === "FAILED" ? "warning" : "success",
         text: data.message,
       });
       await fetchAll();
+    } catch (err) {
+      setBanner({
+        type: "error",
+        text: `Pull model failed: ${err.message}`,
+      });
     } finally {
       setBusyModel(null);
     }
   };
 
   const handleSelectModels = async (primaryModel, fastModel) => {
-    await fetch("/api/models/select", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        primary_model: primaryModel,
-        fast_model: fastModel,
-        update_env: true,
-      }),
-    });
-    setBanner({
-      type: "success",
-      text: `Updated active models: Primary=${primaryModel}, Fast=${fastModel} (saved to .env).`,
-    });
-    await fetchAll();
+    try {
+      const res = await fetch("/api/models/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          primary_model: primaryModel,
+          fast_model: fastModel,
+          update_env: true,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} updating active models`);
+      }
+      const data = await res.json();
+      setModelCatalog((prev) =>
+        prev
+          ? {
+              ...prev,
+              active_primary_model: data.active_primary_model,
+              active_fast_model: data.active_fast_model,
+            }
+          : prev
+      );
+      setStatusData((prev) =>
+        prev
+          ? {
+              ...prev,
+              llm: {
+                ...(prev.llm || {}),
+                model: data.active_primary_model,
+                fast_model: data.active_fast_model,
+              },
+            }
+          : prev
+      );
+      setBanner({
+        type: "success",
+        text: `Updated active models: Primary=${data.active_primary_model}, Fast=${data.active_fast_model} (saved to .env).`,
+      });
+      await fetchAll();
+    } catch (err) {
+      setBanner({
+        type: "error",
+        text: `Failed to update active models: ${err.message}`,
+      });
+    }
   };
 
   const pendingHitlCount = hitlItems.filter((h) => h.status === "PENDING_APPROVAL").length;
@@ -617,7 +693,9 @@ export default function App() {
         {activeTab === "models" && (
           <ModelHubPanel
             modelCatalog={modelCatalog}
+            previewPlan={previewPlan}
             busyModel={busyModel}
+            onPreviewPlan={handlePreviewPlan}
             onAutoInstall={handleAutoInstallModels}
             onPullModel={handlePullModel}
             onSelectModels={handleSelectModels}
