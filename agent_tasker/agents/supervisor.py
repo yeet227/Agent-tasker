@@ -27,6 +27,7 @@ from agent_tasker.guardrails.restore_point import RestorePointManager
 from agent_tasker.memory.knowledge_graph import LocalVectorKnowledgeGraph
 from agent_tasker.memory.playbooks import PlaybookMemoryStore
 from agent_tasker.memory.vault_exporter import MarkdownVaultExporter
+from agent_tasker.models.manager import LocalModelManager
 from agent_tasker.schemas import (
     SubtaskSpecSchema,
     SubtaskStatus,
@@ -114,6 +115,7 @@ class SupervisorOrchestrator:
             verifier=self.verifier,
         )
         self.llm = LLMClient(self.settings)
+        self.model_manager = LocalModelManager(settings=self.settings, store=self.store)
         self._graph = self._build_graph()
 
     def _build_graph(self):
@@ -184,7 +186,7 @@ class SupervisorOrchestrator:
         wants_system = any(
             kw in lowered
             for kw in (
-                "system", "driver", "winget", "package", "os", "windows",
+                "system", "driver", "winget", "choco", "package", "os", "windows",
                 "health", "update", "upgrade", "audit", "fwupdmgr", "apt",
             )
         )
@@ -287,14 +289,14 @@ class SupervisorOrchestrator:
                     SubtaskSpecSchema(
                         task_id=task_id,
                         worker_type="system_inspector",
-                        title="Inspect Windows 11 OS health & telemetry",
+                        title="Inspect Windows 10/11 OS health & telemetry",
                         tool_name="inspect_os_health",
                         arguments={},
                     ),
                     SubtaskSpecSchema(
                         task_id=task_id,
                         worker_type="system_inspector",
-                        title="Audit installed packages (winget/native)",
+                        title="Audit installed packages (winget/choco/native)",
                         tool_name="inspect_installed_packages",
                         arguments={},
                     ),
@@ -324,12 +326,12 @@ class SupervisorOrchestrator:
                         },
                     )
                 )
-            if any(k in lowered for k in ("package", "winget", "upgrade", "update", "software")):
+            if any(k in lowered for k in ("package", "winget", "choco", "upgrade", "update", "software")):
                 specs.append(
                     SubtaskSpecSchema(
                         task_id=task_id,
                         worker_type="system_inspector",
-                        title="Stage Microsoft.PowerToys winget upgrade (HITL + Checksum gated)",
+                        title="Stage Microsoft.PowerToys package upgrade (HITL + Checksum gated)",
                         tool_name="stage_package_update",
                         arguments={
                             "package_id": "Microsoft.PowerToys",

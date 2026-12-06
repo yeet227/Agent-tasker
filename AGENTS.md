@@ -1,8 +1,8 @@
 # AGENTS.md — Agent-Tasker Multi-Agent Architecture, Schemas & Safety Rules
 
-> **Version:** 2.0.0 (Pass 2 — Multi-Strategy Swarming, Compounding Memory & Hardware Safeguards)  
+> **Version:** 2.1.0 (Windows 10 & 11 Compatibility + Automated Multi-Size AI Model Provisioning)  
 > **Orchestration Pattern:** Supervisor–Worker Swarm (LangGraph + Model Context Protocol [MCP])  
-> **Primary Target OS:** Windows 11 Desktop (`winget`, `pnputil`, `Checkpoint-Computer`, CIM/PowerShell), with cross-platform adapters for Linux (`apt`/`fwupdmgr`) and macOS (`brew`).
+> **Primary Target OS:** Windows 10 & Windows 11 (`winget`, `choco` / PowerShell 5.1+ fallback, `pnputil`, `Checkpoint-Computer`, CIM/PowerShell), with cross-platform adapters for Linux (`apt`/`fwupdmgr`) and macOS (`brew`).
 
 ---
 
@@ -43,20 +43,24 @@
   - Crawls target domains via `OutboundRequestManager`, classifies `internal` vs. `external` links, calculates node degrees, and persists entities/edges to both `link_graphs` and the persistent `kg_relationships` Knowledge Graph.
 
 ### 1.5 `SystemInspectorWorker` (`worker_type: "system_inspector"`) & `MaintenanceAgent`
-- **Role:** Windows 11 local OS health, package, and device driver auditor + Pre-Flight Restore Point protector.
+- **Role:** Windows 10 & Windows 11 local OS health, package, and device driver auditor + Pre-Flight Restore Point protector.
 - **MCP Tools:**
   - Autonomous (`READ_ONLY`): `inspect_os_health`, `inspect_installed_packages`, `inspect_device_drivers`.
   - Gated (`SYSTEM_MUTATION`): `stage_package_update`, `stage_driver_update`, `stage_file_modification`.
 - **Behavior:**
-  - Inspects CPU, RAM, disk (`psutil`), outdated packages (`winget upgrade --include-unknown`), and signed PnP drivers (`pnputil`, `Win32_PnPSignedDriver`).
-  - **Pre-Flight Restore Point Hook:** Whenever a `SYSTEM_MUTATION` is approved by the user, `RestorePointManager` unconditionally creates a pre-flight OS restore point (`Checkpoint-Computer` on Windows 11, or file backup snapshot for file mutations) and attaches a one-click rollback command before executing the mutation.
+  - Inspects CPU, RAM, disk (`psutil`), Windows 10 vs. Windows 11 build (`build >= 22000`), outdated packages (`winget upgrade --include-unknown`, falling back to `choco outdated -r` or PowerShell registry inventory when `winget` is absent on Windows 10), and signed PnP drivers (`pnputil`, `Win32_PnPSignedDriver` with PowerShell 5.1 array safety).
+  - **Pre-Flight Restore Point Hook:** Whenever a `SYSTEM_MUTATION` is approved by the user, `RestorePointManager` unconditionally creates a pre-flight OS restore point (`Enable-ComputerRestore` + `Checkpoint-Computer` on Windows 10/11, or file backup snapshot for file mutations) and attaches a one-click rollback command before executing the mutation.
 
 ### 1.6 `VerifierCriticAgent` (`worker_type: "verifier_agent"`)
 - **Role:** Pre-delivery accuracy, checksum, and digital signature auditor.
 - **MCP Tools:** `verify_research_claims`, `verify_update_integrity` (`READ_ONLY`).
 - **Behavior:**
   - Audits synthesized research claims against retrieved source excerpts (`grounding_score`, `verified_claims`, `unverified_claims`).
-  - Verifies SHA-256 checksums (`hashlib.sha256`) and publisher digital signatures (`Authenticode` / trusted publisher authorities) on proposed Windows 11 driver and software updates. Flags `CHECKSUM_MISMATCH` or `SIGNATURE_INVALID` immediately.
+  - Verifies SHA-256 checksums (`hashlib.sha256`) and publisher digital signatures (`Authenticode` / trusted publisher authorities) on proposed Windows 10/11 driver and software updates. Flags `CHECKSUM_MISMATCH` or `SIGNATURE_INVALID` immediately.
+
+### 1.7 `LocalModelManager` (Hardware-Tiered Multi-Size AI Provisioner)
+- **Role:** Detects Windows 10/11 edition, CPU threads, physical RAM, true 64-bit GPU VRAM, laptop vs. desktop enclosure, and free disk space, then automatically provisions a multi-size Ollama model pack (`1B–3B` small, `7B–8B` medium, `14B` large, `32B` XL) tailored to the machine.
+- **Tiers:** `ultra_light`, `laptop`, `desktop`, `workstation`, `enthusiast`, and `all_sizes` with disk-space safety fallback and `.env` synchronization (`OLLAMA_MODEL`, `OLLAMA_FAST_MODEL`, `MODEL_TIER`).
 
 ---
 

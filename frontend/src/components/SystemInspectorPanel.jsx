@@ -20,9 +20,13 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
             Local System & Driver Inspector ({health.display_os})
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Read-only OS telemetry (`psutil`, `{packages.native_manager}`, `pnputil`). Staging any
-            upgrade routes strictly through the HITL approval queue.
+            Read-only OS telemetry (<code>psutil</code>, <code>{packages.native_manager}</code>,{" "}
+            <code>pnputil</code>) for {health.os_edition || "Windows 10/11"}. Staging any upgrade
+            routes strictly through the HITL approval queue.
           </p>
+          {packages.winget_install_hint && (
+            <p className="mt-1 text-xs text-amber-300">{packages.winget_install_hint}</p>
+          )}
         </div>
         <button
           id="refresh-inspector-btn"
@@ -141,7 +145,7 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
           <div className="mb-3 flex items-center gap-2">
             <Wrench className="h-4 w-4 text-amber-400" />
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              Windows 11 PnP Drivers ({drivers.drivers?.length || 0})
+              Windows 10/11 PnP Drivers ({drivers.drivers?.length || 0})
             </h3>
           </div>
           <div className="space-y-2.5">

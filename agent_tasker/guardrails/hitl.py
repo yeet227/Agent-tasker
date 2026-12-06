@@ -58,7 +58,7 @@ class HITLGatekeeper:
         *,
         execution_mode: str = "dry_run",
         require_preflight_restore_point: bool = True,
-        os_profile: str = "windows11",
+        os_profile: str = "windows",
         restore_manager: RestorePointManager | None = None,
     ) -> None:
         self.store = store

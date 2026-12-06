@@ -11,6 +11,7 @@ import {
   Lock,
   Play,
   ShieldCheck,
+  Sparkles,
   Terminal,
   AlertTriangle,
 } from "lucide-react";
@@ -20,6 +21,7 @@ import SystemInspectorPanel from "./components/SystemInspectorPanel";
 import LiveLogsPanel from "./components/LiveLogsPanel";
 import MemoryVaultPanel from "./components/MemoryVaultPanel";
 import WatchersGovernorPanel from "./components/WatchersGovernorPanel";
+import ModelHubPanel from "./components/ModelHubPanel";
 
 const PRESET_GOALS = [
   {
@@ -27,8 +29,8 @@ const PRESET_GOALS = [
     goal: "Research Model Context Protocol multi-agent architecture across official docs, GitHub, and archives, verify claims, and export to vault.",
   },
   {
-    label: "Windows 11 Driver & Winget Audit + Stage Updates",
-    goal: "Audit Windows 11 system health, outdated winget packages, and PnP device drivers, and stage recommended updates for approval.",
+    label: "Windows 10/11 Driver & Package Audit + Stage Updates",
+    goal: "Audit Windows 10/11 system health, outdated winget or choco packages, and PnP device drivers, and stage recommended updates for approval.",
   },
   {
     label: "Playwright Dynamic Render + Link Map",
@@ -57,6 +59,8 @@ export default function App() {
   const [hitlItems, setHitlItems] = useState([]);
   const [restorePoints, setRestorePoints] = useState([]);
   const [systemData, setSystemData] = useState(null);
+  const [modelCatalog, setModelCatalog] = useState(null);
+  const [busyModel, setBusyModel] = useState(null);
   const [kgSearchResults, setKgSearchResults] = useState([]);
   const [kgOverview, setKgOverview] = useState(null);
   const [playbooks, setPlaybooks] = useState([]);
@@ -70,7 +74,7 @@ export default function App() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [sRes, tRes, wRes, lRes, gRes, hRes, rRes, mRes, pRes, vRes, jRes, iRes] =
+      const [sRes, tRes, wRes, lRes, gRes, hRes, rRes, mRes, pRes, vRes, jRes, iRes, mcRes] =
         await Promise.all([
           fetch("/api/status"),
           fetch("/api/tasks"),
@@ -84,6 +88,7 @@ export default function App() {
           fetch("/api/memory/vault"),
           fetch("/api/watchers/jobs"),
           fetch("/api/watchers/inbox"),
+          fetch("/api/models/catalog"),
         ]);
       if (sRes.ok) setStatusData(await sRes.json());
       if (tRes.ok) setTasks(await tRes.json());
@@ -100,6 +105,7 @@ export default function App() {
       if (vRes.ok) setVaultFiles(await vRes.json());
       if (jRes.ok) setJobs(await jRes.json());
       if (iRes.ok) setInboxItems(await iRes.json());
+      if (mcRes.ok) setModelCatalog(await mcRes.json());
     } catch {
       // ignore transient polling failure
     }
@@ -274,6 +280,64 @@ export default function App() {
     await fetchAll();
   };
 
+  const handleAutoInstallModels = async (tier, mode, dryRun) => {
+    setBusyModel("__pack__");
+    try {
+      const res = await fetch("/api/models/auto-install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tier, mode, dry_run: dryRun, update_env: !dryRun }),
+      });
+      const data = await res.json();
+      const models = (data.plan?.models_to_install || []).join(", ");
+      setBanner({
+        type: dryRun ? "warning" : "success",
+        text: dryRun
+          ? `Dry-Run Plan (${data.plan?.resolved_tier}): ${models} (~${data.plan?.total_download_gb} GB)`
+          : `Model Pack Provisioned (${data.plan?.resolved_tier}): Primary=${data.active_primary_model}, Fast=${data.active_fast_model}`,
+      });
+      await fetchAll();
+    } finally {
+      setBusyModel(null);
+    }
+  };
+
+  const handlePullModel = async (modelName) => {
+    setBusyModel(modelName);
+    try {
+      const res = await fetch("/api/models/pull", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_name: modelName, dry_run: false }),
+      });
+      const data = await res.json();
+      setBanner({
+        type: data.status === "FAILED" ? "warning" : "success",
+        text: data.message,
+      });
+      await fetchAll();
+    } finally {
+      setBusyModel(null);
+    }
+  };
+
+  const handleSelectModels = async (primaryModel, fastModel) => {
+    await fetch("/api/models/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        primary_model: primaryModel,
+        fast_model: fastModel,
+        update_env: true,
+      }),
+    });
+    setBanner({
+      type: "success",
+      text: `Updated active models: Primary=${primaryModel}, Fast=${fastModel} (saved to .env).`,
+    });
+    await fetchAll();
+  };
+
   const pendingHitlCount = hitlItems.filter((h) => h.status === "PENDING_APPROVAL").length;
   const activeWorkersCount = workers.filter((w) => w.status === "RUNNING").length;
   const latestTask = tasks[0] || null;
@@ -292,7 +356,7 @@ export default function App() {
                 Agent-Tasker <span className="font-mono text-xs font-medium text-sky-400">v2.0</span>
               </h1>
               <p className="text-xs text-slate-400">
-                Windows 11 Multi-Strategy Swarm · Vector KG · Playwright · Restore Points
+                Windows 10 &amp; 11 Multi-Strategy Swarm · Multi-Size AI Models · Vector KG · Restore Points
               </p>
             </div>
           </div>
@@ -338,7 +402,7 @@ export default function App() {
                 type="text"
                 value={goalInput}
                 onChange={(e) => setGoalInput(e.target.value)}
-                placeholder="Assign an open-ended goal in plain English (spawns 4-strategy Parallel Discovery Swarm or Windows 11 Audit)..."
+                placeholder="Assign an open-ended goal in plain English (spawns 4-strategy Parallel Discovery Swarm or Windows 10/11 Audit)..."
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-4 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
               />
             </div>
@@ -392,10 +456,11 @@ export default function App() {
           {[
             { id: "workers", label: "Swarm & Reports", icon: Layers, count: workers.length },
             { id: "hitl", label: "HITL & Restore Points", icon: Lock, count: pendingHitlCount },
+            { id: "models", label: "Local AI Models", icon: Sparkles, count: modelCatalog?.catalog?.length },
             { id: "memory", label: "Memory & Vault", icon: BookOpen, count: vaultFiles.length },
             { id: "watchers", label: "Watchers & Governor", icon: Gauge, count: jobs.length },
             { id: "graph", label: "Link-Graph", icon: GitBranch, count: graphs.length },
-            { id: "inspector", label: "Windows 11 Inspector", icon: Cpu },
+            { id: "inspector", label: "Windows 10/11 Inspector", icon: Cpu },
             { id: "logs", label: "Live Logs", icon: Activity, count: logs.length },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -546,6 +611,16 @@ export default function App() {
             onReject={handleRejectHitl}
             onRollback={handleRollbackHitl}
             busyId={busyHitlId}
+          />
+        )}
+
+        {activeTab === "models" && (
+          <ModelHubPanel
+            modelCatalog={modelCatalog}
+            busyModel={busyModel}
+            onAutoInstall={handleAutoInstallModels}
+            onPullModel={handlePullModel}
+            onSelectModels={handleSelectModels}
           />
         )}
 

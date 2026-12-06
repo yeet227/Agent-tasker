@@ -70,6 +70,24 @@ class VerifyUpdateRequest(BaseModel):
     publisher: str | None = None
 
 
+class AutoInstallModelsRequest(BaseModel):
+    tier: str = Field(default="auto")
+    mode: str = Field(default="pack")
+    dry_run: bool = Field(default=False)
+    update_env: bool = Field(default=True)
+
+
+class PullModelRequest(BaseModel):
+    model_name: str
+    dry_run: bool = Field(default=False)
+
+
+class SelectModelRequest(BaseModel):
+    primary_model: str
+    fast_model: str | None = None
+    update_env: bool = Field(default=True)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     orchestrator = SupervisorOrchestrator(settings=cfg)
@@ -106,7 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await scheduler.stop()
 
     app = FastAPI(
-        title="Agent-Tasker v2 (Windows 11 Local Multi-Agent Assistant)",
+        title="Agent-Tasker v2 (Windows 10/11 Local Multi-Agent Assistant)",
         version="2.0.0",
         lifespan=lifespan,
     )
@@ -127,9 +145,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         subtasks = orchestrator.store.list_subtasks(limit=100)
         active_workers = sum(1 for s in subtasks if s["status"] == "RUNNING")
         pending_hitl = len(orchestrator.store.list_hitl_requests(status="PENDING_APPROVAL"))
+        hw = orchestrator.model_manager.detect_hardware_profile()
         return {
             "version": "2.0.0",
             "llm": orchestrator.llm.active_provider_info(),
+            "os_info": hw["os_info"],
+            "hardware": hw,
+            "recommended_tier": hw["recommended_tier"],
             "max_concurrent_workers": cfg.max_concurrent_workers,
             "active_workers": active_workers,
             "pending_hitl_count": pending_hitl,
@@ -357,6 +379,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def scan_inbox_now() -> dict[str, Any]:
         processed = inbox_watcher.scan_and_process_once()
         return {"processed_count": len(processed), "processed": processed}
+
+    # ---- Multi-Size Local AI Models & Hardware Provisioning ----
+
+    @app.get("/api/models/hardware")
+    async def get_models_hardware() -> dict[str, Any]:
+        hw = orchestrator.model_manager.detect_hardware_profile()
+        plan = orchestrator.model_manager.build_install_plan(
+            tier=cfg.model_tier, mode="pack", hardware=hw
+        )
+        ollama = await orchestrator.model_manager.get_ollama_status()
+        return {"hardware": hw, "ollama": ollama, "recommended_plan": plan}
+
+    @app.get("/api/models/catalog")
+    async def get_models_catalog() -> dict[str, Any]:
+        return await orchestrator.model_manager.get_catalog_with_status()
+
+    @app.post("/api/models/auto-install")
+    async def auto_install_models(payload: AutoInstallModelsRequest) -> dict[str, Any]:
+        return await orchestrator.model_manager.install_tier_pack(
+            tier=payload.tier,
+            mode=payload.mode,
+            update_env=payload.update_env,
+            dry_run=payload.dry_run,
+        )
+
+    @app.post("/api/models/pull")
+    async def pull_single_model(payload: PullModelRequest) -> dict[str, Any]:
+        return await orchestrator.model_manager.pull_model(
+            payload.model_name, dry_run=payload.dry_run
+        )
+
+    @app.post("/api/models/select")
+    async def select_active_models(payload: SelectModelRequest) -> dict[str, Any]:
+        return orchestrator.model_manager.set_active_models(
+            primary_model=payload.primary_model,
+            fast_model=payload.fast_model,
+            update_env=payload.update_env,
+        )
 
     # ---- MCP Discovery & Invocation ----
 

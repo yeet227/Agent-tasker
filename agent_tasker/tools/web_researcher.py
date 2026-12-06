@@ -28,14 +28,14 @@ _OFFLINE_REFERENCE_KB: dict[str, dict[str, str]] = {
         ),
     },
     "windows11": {
-        "title": "Windows 11 Local Package & Driver Maintenance Reference",
+        "title": "Windows 10 & 11 Local Package & Driver Maintenance Reference",
         "source_url": "https://learn.microsoft.com/en-us/windows/package-manager/winget/",
         "body": (
-            "Windows 11 ships with `winget` (Windows Package Manager) for inspecting and upgrading "
-            "installed software (`winget upgrade --include-unknown`), and `pnputil.exe` plus PowerShell "
-            "CIM (`Win32_PnPSignedDriver`) for auditing signed device drivers (`pnputil /enum-devices /problem`). "
-            "System mutations such as `winget upgrade` or `pnputil /add-driver /install` should always require "
-            "explicit administrator review before execution."
+            "Windows 10 and Windows 11 use `winget` (Windows Package Manager) or Chocolatey (`choco`) "
+            "for inspecting and upgrading installed software (`winget upgrade --include-unknown`), and "
+            "`pnputil.exe` plus PowerShell CIM (`Win32_PnPSignedDriver`) for auditing signed device drivers "
+            "(`pnputil /enum-devices /problem`). System mutations such as `winget upgrade`, `choco upgrade`, "
+            "or `pnputil /add-driver /install` always require explicit administrator review before execution."
         ),
     },
     "langgraph": {

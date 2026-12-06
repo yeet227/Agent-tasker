@@ -12,7 +12,8 @@ from uuid import uuid4
 from agent_tasker.database import SQLiteStateStore
 
 _WINGET_ID_RE = re.compile(r"--id\s+([^\s]+)", re.IGNORECASE)
-_PNPUTIL_INF_RE = re.compile(r'/add-driver\s+"?([^"\s]+)"?', re.IGNORECASE)
+_CHOCO_ID_RE = re.compile(r"choco\s+(?:upgrade|install)\s+([^\s]+)", re.IGNORECASE)
+_PNPUTIL_INF_RE = re.compile(r'(?:/add-driver|-i\s+-a)\s+"?([^"\s]+)"?', re.IGNORECASE)
 
 
 class RestorePointManager:
@@ -22,7 +23,7 @@ class RestorePointManager:
         self,
         store: SQLiteStateStore,
         *,
-        os_profile: str = "windows11",
+        os_profile: str = "windows",
         execution_mode: str = "dry_run",
     ) -> None:
         self.store = store
@@ -40,12 +41,20 @@ class RestorePointManager:
         backup_payload: dict[str, Any] = {"tool_name": tool_name}
 
         if tool_name == "stage_package_update":
-            match = _WINGET_ID_RE.search(exact_command)
-            pkg_id = match.group(1) if match else str(arguments.get("package_id", "Package"))
-            rollback_cmd = (
-                f"winget uninstall --id {pkg_id} --exact --silent && "
-                f'powershell -NoProfile -Command "Restore-Computer -RestorePoint (Get-ComputerRestorePoint | Select-Object -Last 1 -ExpandProperty SequenceNumber) -Confirm:$false"'
-            )
+            choco_match = _CHOCO_ID_RE.search(exact_command)
+            if choco_match:
+                pkg_id = choco_match.group(1)
+                rollback_cmd = (
+                    f"choco uninstall {pkg_id} -y && "
+                    f'powershell -NoProfile -Command "Restore-Computer -RestorePoint (Get-ComputerRestorePoint | Select-Object -Last 1 -ExpandProperty SequenceNumber) -Confirm:$false"'
+                )
+            else:
+                match = _WINGET_ID_RE.search(exact_command)
+                pkg_id = match.group(1) if match else str(arguments.get("package_id", "Package"))
+                rollback_cmd = (
+                    f"winget uninstall --id {pkg_id} --exact --silent && "
+                    f'powershell -NoProfile -Command "Restore-Computer -RestorePoint (Get-ComputerRestorePoint | Select-Object -Last 1 -ExpandProperty SequenceNumber) -Confirm:$false"'
+                )
         elif tool_name == "stage_driver_update":
             match = _PNPUTIL_INF_RE.search(exact_command)
             inf_name = match.group(1) if match else str(arguments.get("inf_path", "oem.inf"))
@@ -87,11 +96,15 @@ class RestorePointManager:
             restore_id, tool_name, exact_command, args
         )
 
-        # On live Windows 11 systems, trigger native Checkpoint-Computer before mutation
+        # On live Windows 10/11 systems, ensure System Restore is enabled and trigger Checkpoint-Computer
         if self.execution_mode == "live" and platform.system() == "Windows" and tool_name != "stage_file_modification":
+            live_ps = (
+                'Enable-ComputerRestore -Drive "$env:SystemDrive\\" -ErrorAction SilentlyContinue; '
+                + snapshot_cmd
+            )
             try:
                 subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", snapshot_cmd],
+                    ["powershell", "-NoProfile", "-Command", live_ps],
                     capture_output=True,
                     text=True,
                     timeout=30,

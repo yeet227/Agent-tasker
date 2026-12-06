@@ -14,15 +14,17 @@ from agent_tasker.agents.supervisor import SupervisorOrchestrator
 from agent_tasker.config import get_settings
 from agent_tasker.watchers.inbox_watcher import InboxFolderWatcher
 
-app = typer.Typer(help="Agent-Tasker v2: Local-first Windows 11 multi-agent assistant CLI.")
+app = typer.Typer(help="Agent-Tasker v2: Local-first Windows 10/11 multi-agent assistant CLI.")
 hitl_app = typer.Typer(help="Manage Human-in-the-Loop (HITL) pending mutations.")
 memory_app = typer.Typer(help="Query Persistent Vector Knowledge Graph and playbooks.")
 restore_app = typer.Typer(help="Inspect and execute Pre-Flight Restore Point rollbacks.")
 inbox_app = typer.Typer(help="Scan and organize watched inbox/ folder.")
+models_app = typer.Typer(help="Detect hardware & auto-install multi-size local Ollama AI models.")
 app.add_typer(hitl_app, name="hitl")
 app.add_typer(memory_app, name="memory")
 app.add_typer(restore_app, name="restore")
 app.add_typer(inbox_app, name="inbox")
+app.add_typer(models_app, name="models")
 console = Console()
 
 
@@ -53,7 +55,7 @@ def run(goal: str = typer.Argument(..., help="Plain-English goal for the Supervi
 
 @app.command()
 def inspect() -> None:
-    """Inspect local OS health, packages (winget/apt/brew), and Windows 11 PnP drivers."""
+    """Inspect local OS health, packages (winget/choco/apt/brew), and Windows 10/11 PnP drivers."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
 
     async def _do():
@@ -168,6 +170,102 @@ def inbox_scan() -> None:
     )
     items = watcher.scan_and_process_once()
     console.print(f"Processed {len(items)} inbox file(s).")
+
+
+@models_app.command("detect")
+def models_detect() -> None:
+    """Detect hardware (CPU, RAM, GPU/VRAM, laptop/desktop) and recommended multi-size model pack."""
+    orchestrator = SupervisorOrchestrator(settings=get_settings())
+    hw = orchestrator.model_manager.detect_hardware_profile()
+    plan = orchestrator.model_manager.build_install_plan(tier="auto", mode="pack", hardware=hw)
+    console.print(
+        Panel(
+            f"OS: {hw['os_info']['display_os']} | Form Factor: {hw['form_factor'].upper()}\n"
+            f"CPU: {hw['cpu_cores_logical']} threads | RAM: {hw['ram_total_gb']} GB | "
+            f"GPU: {hw['gpu_name']} ({hw['vram_total_gb']} GB VRAM) | Free Disk: {hw['disk_free_gb']} GB\n"
+            f"Recommended Tier: [bold cyan]{plan['resolved_tier']}[/] ({plan['tier_label']})\n"
+            f"Models: {', '.join(plan['models_to_install'])} (Total ~{plan['total_download_gb']} GB)",
+            title="Hardware & AI Model Profile",
+            border_style="cyan",
+        )
+    )
+
+
+@models_app.command("list")
+def models_list() -> None:
+    """List multi-size local AI model catalog and hardware compatibility."""
+    orchestrator = SupervisorOrchestrator(settings=get_settings())
+    data = asyncio.run(orchestrator.model_manager.get_catalog_with_status())
+    table = Table(title="Multi-Size Local AI Model Catalog")
+    table.add_column("Model")
+    table.add_column("Size Class")
+    table.add_column("Disk GB")
+    table.add_column("Min RAM / VRAM")
+    table.add_column("Fits Hardware")
+    table.add_column("Installed")
+    for item in data["catalog"]:
+        table.add_row(
+            item["name"],
+            f"{item['size_class']} ({item['parameters']})",
+            str(item["size_gb"]),
+            f"{item['min_ram_gb']}G / {item['min_vram_gb']}G",
+            "YES" if item["fits_hardware"] else "NO",
+            "YES" if item["installed"] else "NO",
+        )
+    console.print(table)
+
+
+@models_app.command("auto-install")
+def models_auto_install(
+    tier: str = typer.Option("auto", help="auto|ultra_light|laptop|desktop|workstation|enthusiast|all_sizes"),
+    mode: str = typer.Option("pack", help="pack (multi-size) or primary_only"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview install plan without pulling"),
+    no_env: bool = typer.Option(False, "--no-env", help="Do not update .env"),
+) -> None:
+    """Automatically detect hardware and install a multi-size Ollama model pack."""
+    orchestrator = SupervisorOrchestrator(settings=get_settings())
+    result = asyncio.run(
+        orchestrator.model_manager.install_tier_pack(
+            tier=tier,
+            mode=mode,
+            update_env=not no_env,
+            dry_run=dry_run,
+        )
+    )
+    console.print(
+        f"[bold]Tier:[/] {result['plan']['resolved_tier']} | "
+        f"[bold]Primary:[/] {result['active_primary_model']} | "
+        f"[bold]Fast Worker:[/] {result['active_fast_model']}"
+    )
+    for r in result["results"]:
+        console.print(f"  - {r['model']}: {r['status']} ({r.get('message', '')})")
+
+
+@models_app.command("pull")
+def models_pull(
+    model_name: str = typer.Argument(..., help="Ollama model tag, e.g. llama3.2:3b"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Pull a specific Ollama model."""
+    orchestrator = SupervisorOrchestrator(settings=get_settings())
+    res = asyncio.run(orchestrator.model_manager.pull_model(model_name, dry_run=dry_run))
+    console.print(res)
+
+
+@models_app.command("select")
+def models_select(
+    primary_model: str = typer.Argument(..., help="Primary Supervisor model tag"),
+    fast: str | None = typer.Option(None, "--fast", help="Fast Worker model tag"),
+    no_env: bool = typer.Option(False, "--no-env"),
+) -> None:
+    """Select active primary and fast worker models and persist to .env."""
+    orchestrator = SupervisorOrchestrator(settings=get_settings())
+    res = orchestrator.model_manager.set_active_models(
+        primary_model=primary_model,
+        fast_model=fast,
+        update_env=not no_env,
+    )
+    console.print(res)
 
 
 def main() -> None:

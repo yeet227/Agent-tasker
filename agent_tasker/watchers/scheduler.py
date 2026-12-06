@@ -36,10 +36,10 @@ class BackgroundSchedulerDaemon:
     def _seed_default_jobs(self) -> None:
         self.store.upsert_scheduled_job(
             job_id="job-weekly-win11-audit",
-            name="Weekly Windows 11 Driver & Security Check",
-            cron_description="Every 7 days (Read-Only OS, Winget & PnP Driver Audit)",
+            name="Weekly Windows 10/11 Driver & Security Check",
+            cron_description="Every 7 days (Read-Only OS, Winget/Choco & PnP Driver Audit)",
             interval_seconds=604800,
-            goal="Audit Windows 11 system health, outdated winget packages, and signed PnP device drivers.",
+            goal="Audit Windows 10/11 system health, outdated winget/choco packages, and signed PnP device drivers.",
             enabled=True,
         )
         self.store.upsert_scheduled_job(

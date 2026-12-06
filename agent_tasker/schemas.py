@@ -155,10 +155,72 @@ class RestorePointSchema(BaseModel):
     approval_id: str
     task_id: str
     description: str
-    os_profile: str = "windows11"
+    os_profile: str = "windows"
     snapshot_command: str
     rollback_command: str
     status: Literal["CREATED", "ROLLED_BACK", "FAILED"] = "CREATED"
     created_at: str = Field(default_factory=utc_now_iso)
     rolled_back_at: str | None = None
     rollback_output: str | None = None
+
+
+class WindowsOSInfoSchema(BaseModel):
+    host_os: str
+    os_family: str
+    os_edition: str
+    os_build: int | None = None
+    display_os: str
+    is_windows10: bool = False
+    is_windows11: bool = False
+    winget_available: bool = False
+    choco_available: bool = False
+    pnputil_modern_flags: bool = True
+    recommended_package_manager: str = "winget"
+
+
+class HardwareProfileSchema(BaseModel):
+    cpu_cores_logical: int
+    ram_total_gb: float
+    vram_total_gb: float
+    gpu_name: str
+    disk_free_gb: float
+    form_factor: Literal["laptop", "desktop"]
+    is_laptop: bool
+    os_info: WindowsOSInfoSchema
+    recommended_tier: str
+
+
+class ModelCatalogEntrySchema(BaseModel):
+    name: str
+    size_class: Literal["small", "medium", "large", "xl"]
+    parameters: str
+    size_gb: float
+    min_ram_gb: float
+    min_vram_gb: float
+    role: Literal["fast_worker", "general_supervisor", "coding_specialist", "heavy_reasoning"]
+    description: str
+    installed: bool = False
+    fits_hardware: bool = True
+
+
+class ModelInstallPlanSchema(BaseModel):
+    requested_tier: str
+    resolved_tier: str
+    mode: Literal["pack", "primary_only"] = "pack"
+    primary_model: str
+    fast_model: str
+    recommended_workers: int
+    models_to_install: list[str] = Field(default_factory=list)
+    skipped_models: list[dict[str, str]] = Field(default_factory=list)
+    total_download_gb: float = 0.0
+    disk_constrained: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+class ModelInstallResultSchema(BaseModel):
+    plan: ModelInstallPlanSchema
+    ollama_running: bool
+    results: list[dict[str, Any]] = Field(default_factory=list)
+    active_primary_model: str
+    active_fast_model: str
+    env_updated: bool = False

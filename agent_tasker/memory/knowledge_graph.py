@@ -54,7 +54,10 @@ def extract_entities(text: str, source_url: str = "") -> list[str]:
     if parsed.netloc:
         entities.append(parsed.netloc.lower())
     # Capture CamelCase / Uppercase acronyms / technical tools
-    for match in re.findall(r"\b(?:[A-Z][a-zA-Z0-9]{2,}|[A-Z]{2,6}|winget|pnputil|robots\.txt|Windows 11)\b", text):
+    for match in re.findall(
+        r"\b(?:[A-Z][a-zA-Z0-9]{2,}|[A-Z]{2,6}|winget|choco|pnputil|robots\.txt|Windows 10|Windows 11)\b",
+        text,
+    ):
         if match not in entities:
             entities.append(match)
         if len(entities) >= 10:

@@ -1,4 +1,4 @@
-"""Local System & Driver Inspector MCP toolset tailored for Windows 11 with cross-platform support."""
+"""Local System & Driver Inspector MCP toolset tailored for Windows 10 & Windows 11 with cross-platform support."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import psutil
 from agent_tasker.config import Settings
 from agent_tasker.database import SQLiteStateStore
 from agent_tasker.guardrails.hitl import HITLGatekeeper
+from agent_tasker.models.manager import detect_windows_os_info
 from agent_tasker.schemas import ActionCategory, RiskLevel
 from agent_tasker.tools.mcp_registry import MCPToolDefinition, MCPToolRegistry
 
@@ -26,8 +27,36 @@ def _run_readonly_cmd(cmd: list[str], timeout: int = 12) -> tuple[int, str, str]
         return 1, "", str(exc)
 
 
-def _windows11_baseline_packages() -> list[dict[str, str]]:
-    """Structured Windows 11 winget candidate upgrades used on native Windows fallback or Linux preview."""
+def _windows_baseline_packages(use_choco: bool = False) -> list[dict[str, str]]:
+    """Structured Windows 10/11 package upgrade candidates (winget or choco fallback)."""
+    if use_choco:
+        return [
+            {
+                "name": "Microsoft PowerToys",
+                "package_id": "powertoys",
+                "installed_version": "0.84.1",
+                "available_version": "0.86.0",
+                "source": "choco",
+                "suggested_command": "choco upgrade powertoys -y",
+            },
+            {
+                "name": "Git for Windows",
+                "package_id": "git",
+                "installed_version": "2.46.2",
+                "available_version": "2.47.1",
+                "source": "choco",
+                "suggested_command": "choco upgrade git -y",
+            },
+            {
+                "name": "Windows Terminal",
+                "package_id": "microsoft-windows-terminal",
+                "installed_version": "1.20.11781.0",
+                "available_version": "1.21.2911.0",
+                "source": "choco",
+                "suggested_command": "choco upgrade microsoft-windows-terminal -y",
+            },
+        ]
+
     return [
         {
             "name": "Microsoft PowerToys",
@@ -56,8 +85,13 @@ def _windows11_baseline_packages() -> list[dict[str, str]]:
     ]
 
 
-def _windows11_baseline_drivers() -> list[dict[str, str]]:
-    """Structured Windows 11 pnputil/CIM driver inventory for Windows 11 diagnostics."""
+def _windows_baseline_drivers(modern_pnputil: bool = True) -> list[dict[str, str]]:
+    """Structured Windows 10/11 pnputil/CIM driver inventory."""
+    def _drv_cmd(inf_path: str) -> str:
+        if modern_pnputil:
+            return f'pnputil /add-driver "{inf_path}" /install'
+        return f'pnputil -i -a "{inf_path}"'
+
     return [
         {
             "device_name": "Intel(R) Wi-Fi 6E AX211 160MHz",
@@ -67,7 +101,7 @@ def _windows11_baseline_drivers() -> list[dict[str, str]]:
             "latest_version": "23.90.0.2",
             "status": "OUTDATED",
             "signed": "True",
-            "suggested_command": 'pnputil /add-driver "C:\\Drivers\\IntelWiFi\\Netwtw6e.inf" /install',
+            "suggested_command": _drv_cmd(r"C:\Drivers\IntelWiFi\Netwtw6e.inf"),
         },
         {
             "device_name": "Realtek PCIe 2.5GbE Family Controller",
@@ -77,7 +111,7 @@ def _windows11_baseline_drivers() -> list[dict[str, str]]:
             "latest_version": "1168.20.726.2024",
             "status": "OUTDATED",
             "signed": "True",
-            "suggested_command": 'pnputil /add-driver "C:\\Drivers\\RealtekLAN\\rt68cx21x64.inf" /install',
+            "suggested_command": _drv_cmd(r"C:\Drivers\RealtekLAN\rt68cx21x64.inf"),
         },
         {
             "device_name": "Microsoft DirectX / WDDM Display Adapter",
@@ -92,8 +126,23 @@ def _windows11_baseline_drivers() -> list[dict[str, str]]:
     ]
 
 
+def _parse_ps_json_records(raw_json: str) -> list[dict[str, Any]]:
+    """Parse PowerShell 5.1 ConvertTo-Json output safely whether array or single dict."""
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
 class SystemInspectorService:
-    """READ_ONLY OS/package/driver inspector + HITL-gated SYSTEM_MUTATION command stagers."""
+    """READ_ONLY OS/package/driver inspector (Win10/Win11/Linux/macOS) + HITL-gated mutation stagers."""
 
     def __init__(self, *, settings: Settings, store: SQLiteStateStore, hitl: HITLGatekeeper) -> None:
         self.settings = settings
@@ -104,20 +153,22 @@ class SystemInspectorService:
         vm = psutil.virtual_memory()
         disk = psutil.disk_usage(str(Path.home()))
         cpu_pct = psutil.cpu_percent(interval=0.1)
-        host_os = platform.system()
+        os_info = detect_windows_os_info(self.settings.target_os_profile)
 
-        os_profile = (
-            "Windows 11 Pro (x64)"
-            if host_os == "Windows" or self.settings.target_os_profile == "windows11"
-            else f"{host_os} {platform.release()}"
-        )
         return {
-            "host_os": host_os,
+            "host_os": os_info["host_os"],
             "host_release": platform.release(),
             "host_machine": platform.machine(),
             "hostname": platform.node(),
             "target_os_profile": self.settings.target_os_profile,
-            "display_os": os_profile,
+            "os_edition": os_info["os_edition"],
+            "os_build": os_info["os_build"],
+            "is_windows10": os_info["is_windows10"],
+            "is_windows11": os_info["is_windows11"],
+            "winget_available": os_info["winget_available"],
+            "choco_available": os_info["choco_available"],
+            "recommended_package_manager": os_info["recommended_package_manager"],
+            "display_os": os_info["display_os"],
             "cpu_cores_logical": psutil.cpu_count(logical=True) or 1,
             "cpu_percent": round(cpu_pct, 1),
             "memory_total_gb": round(vm.total / (1024**3), 2),
@@ -127,38 +178,118 @@ class SystemInspectorService:
             "disk_used_gb": round(disk.used / (1024**3), 2),
             "disk_percent": round(disk.percent, 1),
             "summary": (
-                f"OS Profile: {os_profile} | CPU {cpu_pct:.1f}% | "
+                f"OS Profile: {os_info['display_os']} | CPU {cpu_pct:.1f}% | "
                 f"RAM {vm.percent:.1f}% ({round(vm.used / (1024**3), 1)}/"
                 f"{round(vm.total / (1024**3), 1)} GB) | Disk {disk.percent:.1f}%."
             ),
         }
 
-    def inspect_installed_packages(self) -> dict[str, Any]:
-        host_os = platform.system()
-        native_manager = "winget" if host_os == "Windows" else ("brew" if host_os == "Darwin" else "apt")
+    def inspect_installed_packages(
+        self,
+        *,
+        host_os_override: str | None = None,
+        winget_available_override: bool | None = None,
+        choco_available_override: bool | None = None,
+        cmd_runner: Any | None = None,
+    ) -> dict[str, Any]:
+        runner = cmd_runner or _run_readonly_cmd
+        host_os = host_os_override or platform.system()
+        os_info = detect_windows_os_info(
+            self.settings.target_os_profile,
+            host_system=host_os,
+            winget_path=("winget" if winget_available_override else None)
+            if winget_available_override is not None
+            else None,
+            choco_path=("choco" if choco_available_override else None)
+            if choco_available_override is not None
+            else None,
+        )
+        has_winget = (
+            winget_available_override
+            if winget_available_override is not None
+            else shutil.which("winget") is not None
+        )
+        has_choco = (
+            choco_available_override
+            if choco_available_override is not None
+            else shutil.which("choco") is not None
+        )
+
+        native_manager = (
+            ("winget" if has_winget else ("choco" if has_choco else "powershell_registry"))
+            if host_os == "Windows"
+            else ("brew" if host_os == "Darwin" else "apt")
+        )
         native_findings: list[dict[str, str]] = []
         raw_output = ""
+        winget_install_hint: str | None = None
 
-        if host_os == "Windows" and shutil.which("winget"):
-            code, out, err = _run_readonly_cmd(
-                ["winget", "upgrade", "--include-unknown", "--accept-source-agreements"]
-            )
-            raw_output = out or err
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 4 and "." in parts[1]:
-                    native_findings.append(
-                        {
-                            "name": parts[0],
-                            "package_id": parts[1],
-                            "installed_version": parts[2],
-                            "available_version": parts[3],
-                            "source": "winget",
-                            "suggested_command": f"winget upgrade --id {parts[1]} --exact --silent --accept-package-agreements",
-                        }
+        if host_os == "Windows":
+            if has_winget:
+                code, out, err = runner(
+                    ["winget", "upgrade", "--include-unknown", "--accept-source-agreements"]
+                )
+                raw_output = out or err
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and "." in parts[1]:
+                        native_findings.append(
+                            {
+                                "name": parts[0],
+                                "package_id": parts[1],
+                                "installed_version": parts[2],
+                                "available_version": parts[3],
+                                "source": "winget",
+                                "suggested_command": f"winget upgrade --id {parts[1]} --exact --silent --accept-package-agreements",
+                            }
+                        )
+            elif has_choco:
+                code, out, err = runner(["choco", "outdated", "-r"])
+                raw_output = out or err
+                for line in out.splitlines():
+                    parts = line.split("|")
+                    if len(parts) >= 3:
+                        pkg_id, cur_v, avail_v = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                        if pkg_id:
+                            native_findings.append(
+                                {
+                                    "name": pkg_id,
+                                    "package_id": pkg_id,
+                                    "installed_version": cur_v,
+                                    "available_version": avail_v,
+                                    "source": "choco",
+                                    "suggested_command": f"choco upgrade {pkg_id} -y",
+                                }
+                            )
+            else:
+                winget_install_hint = (
+                    "winget is not installed on this Windows 10 host. Install App Installer "
+                    "from Microsoft Store or https://aka.ms/getwinget, or install Chocolatey."
+                )
+                if shutil.which("powershell") or cmd_runner is not None:
+                    ps_inv = (
+                        "@(Get-ItemProperty 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' "
+                        "-ErrorAction SilentlyContinue | Where-Object {$_.DisplayName} | "
+                        "Select-Object -First 15 DisplayName,DisplayVersion) | ConvertTo-Json -Compress"
                     )
+                    code, out, err = runner(["powershell", "-NoProfile", "-Command", ps_inv])
+                    raw_output = out or err
+                    for item in _parse_ps_json_records(out):
+                        disp = str(item.get("DisplayName", "")).strip()
+                        ver = str(item.get("DisplayVersion", "installed")).strip() or "installed"
+                        if disp:
+                            native_findings.append(
+                                {
+                                    "name": disp,
+                                    "package_id": disp,
+                                    "installed_version": ver,
+                                    "available_version": "check_via_winget_or_vendor",
+                                    "source": "powershell_registry",
+                                    "suggested_command": f'winget upgrade --name "{disp}" --accept-package-agreements',
+                                }
+                            )
         elif host_os == "Darwin" and shutil.which("brew"):
-            code, out, err = _run_readonly_cmd(["brew", "outdated", "--verbose"])
+            code, out, err = runner(["brew", "outdated", "--verbose"])
             raw_output = out or err
             for line in out.splitlines()[:15]:
                 pkg = line.split()[0] if line.split() else line
@@ -174,7 +305,7 @@ class SystemInspectorService:
                         }
                     )
         elif host_os == "Linux" and shutil.which("apt"):
-            code, out, err = _run_readonly_cmd(["apt", "list", "--upgradable"])
+            code, out, err = runner(["apt", "list", "--upgradable"])
             raw_output = out or err
             for line in out.splitlines():
                 if "/" in line and "Listing..." not in line:
@@ -190,83 +321,98 @@ class SystemInspectorService:
                         }
                     )
 
+        use_windows_preview = self.settings.target_os_profile in {
+            "windows",
+            "windows10",
+            "windows11",
+        }
         windows_candidates = (
             native_findings
             if host_os == "Windows" and native_findings
             else (
-                _windows11_baseline_packages()
-                if self.settings.target_os_profile == "windows11"
+                _windows_baseline_packages(use_choco=(host_os == "Windows" and has_choco and not has_winget))
+                if use_windows_preview
                 else native_findings
             )
         )
 
         return {
             "native_manager": native_manager,
+            "os_edition": os_info["os_edition"],
             "target_os_profile": self.settings.target_os_profile,
             "packages": windows_candidates,
             "host_native_findings_count": len(native_findings),
+            "winget_install_hint": winget_install_hint,
             "raw_excerpt": raw_output[:1000],
             "summary": (
-                f"Inspected packages via {native_manager} (profile={self.settings.target_os_profile}); "
-                f"identified {len(windows_candidates)} upgrade candidate(s) with exact HITL-ready commands."
+                f"Inspected packages via {native_manager} ({os_info['os_edition']}, "
+                f"profile={self.settings.target_os_profile}); identified {len(windows_candidates)} "
+                f"upgrade/inventory item(s) with exact HITL-ready commands."
             ),
         }
 
-    def inspect_device_drivers(self) -> dict[str, Any]:
-        host_os = platform.system()
+    def inspect_device_drivers(
+        self,
+        *,
+        host_os_override: str | None = None,
+        cmd_runner: Any | None = None,
+    ) -> dict[str, Any]:
+        runner = cmd_runner or _run_readonly_cmd
+        host_os = host_os_override or platform.system()
+        os_info = detect_windows_os_info(self.settings.target_os_profile, host_system=host_os)
         drivers: list[dict[str, str]] = []
         raw_output = ""
 
-        if host_os == "Windows":
-            if shutil.which("powershell"):
-                ps_cmd = (
-                    "Get-CimInstance Win32_PnPSignedDriver | "
-                    "Where-Object {$_.DeviceName} | "
-                    "Select-Object -First 15 DeviceName,Manufacturer,InfName,DriverVersion,IsSigned | "
-                    "ConvertTo-Json -Compress"
-                )
-                code, out, err = _run_readonly_cmd(["powershell", "-NoProfile", "-Command", ps_cmd])
-                raw_output = out or err
-                if code == 0 and out.startswith("["):
-                    try:
-                        parsed = json.loads(out)
-                        for item in parsed:
-                            drivers.append(
-                                {
-                                    "device_name": str(item.get("DeviceName", "Unknown Device")),
-                                    "provider": str(item.get("Manufacturer", "Unknown")),
-                                    "inf_name": str(item.get("InfName", "")),
-                                    "installed_version": str(item.get("DriverVersion", "")),
-                                    "latest_version": str(item.get("DriverVersion", "")),
-                                    "status": "SIGNED" if item.get("IsSigned") else "UNSIGNED",
-                                    "signed": str(item.get("IsSigned", True)),
-                                    "suggested_command": (
-                                        f'pnputil /enum-drivers | findstr "{item.get("InfName", "")}"'
-                                    ),
-                                }
-                            )
-                    except Exception:
-                        pass
+        if host_os == "Windows" and (shutil.which("powershell") or cmd_runner is not None):
+            # Wrap in @(...) so PowerShell 5.1 (Win10 & Win11) always emits a JSON array
+            ps_cmd = (
+                "@(Get-CimInstance Win32_PnPSignedDriver | "
+                "Where-Object {$_.DeviceName} | "
+                "Select-Object -First 15 DeviceName,Manufacturer,InfName,DriverVersion,IsSigned) | "
+                "ConvertTo-Json -Compress"
+            )
+            code, out, err = runner(["powershell", "-NoProfile", "-Command", ps_cmd])
+            raw_output = out or err
+            if code == 0 and out:
+                for item in _parse_ps_json_records(out):
+                    inf_name = str(item.get("InfName", ""))
+                    drivers.append(
+                        {
+                            "device_name": str(item.get("DeviceName", "Unknown Device")),
+                            "provider": str(item.get("Manufacturer", "Unknown")),
+                            "inf_name": inf_name,
+                            "installed_version": str(item.get("DriverVersion", "")),
+                            "latest_version": str(item.get("DriverVersion", "")),
+                            "status": "SIGNED" if item.get("IsSigned") else "UNSIGNED",
+                            "signed": str(item.get("IsSigned", True)),
+                            "suggested_command": (
+                                f'pnputil /enum-drivers | findstr "{inf_name}"'
+                                if os_info["pnputil_modern_flags"]
+                                else f'pnputil -e | findstr "{inf_name}"'
+                            ),
+                        }
+                    )
         elif host_os == "Linux":
             if shutil.which("fwupdmgr"):
-                _, out, err = _run_readonly_cmd(["fwupdmgr", "get-updates", "--no-authenticate"])
+                _, out, err = runner(["fwupdmgr", "get-updates", "--no-authenticate"])
                 raw_output = out or err
             else:
-                _, out, err = _run_readonly_cmd(["uname", "-r"])
+                _, out, err = runner(["uname", "-r"])
                 raw_output = f"Linux kernel {out}".strip()
 
-        if not drivers and self.settings.target_os_profile == "windows11":
-            drivers = _windows11_baseline_drivers()
+        if not drivers and self.settings.target_os_profile in {"windows", "windows10", "windows11"}:
+            drivers = _windows_baseline_drivers(modern_pnputil=os_info["pnputil_modern_flags"])
 
         outdated = [d for d in drivers if d.get("status") in {"OUTDATED", "UNSIGNED"}]
         return {
             "host_os": host_os,
+            "os_edition": os_info["os_edition"],
             "target_os_profile": self.settings.target_os_profile,
             "drivers": drivers,
             "outdated_count": len(outdated),
             "raw_excerpt": raw_output[:1000],
             "summary": (
-                f"Audited {len(drivers)} Windows 11 device driver(s); "
+                f"Audited {len(drivers)} {os_info['os_edition']} device driver(s); "
                 f"{len(outdated)} driver(s) flagged for review with exact pnputil remediation commands."
             ),
         }
@@ -284,11 +430,11 @@ def register_system_inspector_tools(
     registry.register_tool(
         MCPToolDefinition(
             name="inspect_os_health",
-            description="Inspects local OS profile, CPU, RAM, and disk utilization using native OS APIs and psutil.",
+            description="Inspects local Windows 10/11 or cross-platform OS profile, CPU, RAM, and disk utilization.",
             input_schema={"type": "object", "properties": {}},
             category=ActionCategory.READ_ONLY,
             risk_level=RiskLevel.LOW,
-            risk_summary="Read-only local CPU, memory, disk, and OS version telemetry.",
+            risk_summary="Read-only local CPU, memory, disk, and OS build/version telemetry.",
             handler=service.inspect_os_health,
         )
     )
@@ -296,7 +442,7 @@ def register_system_inspector_tools(
     registry.register_tool(
         MCPToolDefinition(
             name="inspect_installed_packages",
-            description="Audits installed packages and available upgrades (winget on Windows 11, apt on Linux, brew on macOS).",
+            description="Audits installed packages and available upgrades (winget/choco/PowerShell on Windows 10/11, apt on Linux, brew on macOS).",
             input_schema={"type": "object", "properties": {}},
             category=ActionCategory.READ_ONLY,
             risk_level=RiskLevel.LOW,
@@ -308,7 +454,7 @@ def register_system_inspector_tools(
     registry.register_tool(
         MCPToolDefinition(
             name="inspect_device_drivers",
-            description="Audits Windows 11 PnP signed device drivers (pnputil/CIM) or Linux fwupdmgr and drafts update commands.",
+            description="Audits Windows 10/11 PnP signed device drivers (pnputil/CIM) or Linux fwupdmgr and drafts update commands.",
             input_schema={"type": "object", "properties": {}},
             category=ActionCategory.READ_ONLY,
             risk_level=RiskLevel.LOW,
@@ -323,6 +469,9 @@ def register_system_inspector_tools(
         if args.get("exact_command"):
             return str(args["exact_command"])
         pkg_id = str(args.get("package_id", "Microsoft.PowerToys"))
+        manager = str(args.get("source", "winget")).lower()
+        if manager == "choco":
+            return f"choco upgrade {pkg_id} -y"
         version = args.get("version")
         if version:
             return f"winget upgrade --id {pkg_id} --version {version} --exact --silent --accept-package-agreements"
@@ -332,7 +481,10 @@ def register_system_inspector_tools(
         if args.get("exact_command"):
             return str(args["exact_command"])
         inf_path = str(args.get("inf_path", r"C:\Drivers\IntelWiFi\Netwtw6e.inf"))
-        return f'pnputil /add-driver "{inf_path}" /install'
+        os_info = detect_windows_os_info(settings.target_os_profile)
+        if os_info["pnputil_modern_flags"]:
+            return f'pnputil /add-driver "{inf_path}" /install'
+        return f'pnputil -i -a "{inf_path}"'
 
     def _build_file_cmd(args: dict[str, Any]) -> str:
         path = str(args.get("path", "config.json"))
@@ -349,12 +501,13 @@ def register_system_inspector_tools(
     registry.register_tool(
         MCPToolDefinition(
             name="stage_package_update",
-            description="Stages a Windows 11 winget (or native) package upgrade command in the HITL approval queue.",
+            description="Stages a Windows 10/11 winget or Chocolatey package upgrade command in the HITL approval queue.",
             input_schema={
                 "type": "object",
                 "properties": {
                     "package_id": {"type": "string"},
                     "version": {"type": "string"},
+                    "source": {"type": "string"},
                     "exact_command": {"type": "string"},
                     "risk_summary": {"type": "string"},
                 },
@@ -362,7 +515,7 @@ def register_system_inspector_tools(
             },
             category=ActionCategory.SYSTEM_MUTATION,
             risk_level=RiskLevel.MEDIUM,
-            risk_summary="Modifies installed software packages on the local Windows 11 system via winget.",
+            risk_summary="Modifies installed software packages on the local Windows 10/11 system via winget/choco.",
             command_builder=_build_pkg_cmd,
         )
     )
@@ -370,7 +523,7 @@ def register_system_inspector_tools(
     registry.register_tool(
         MCPToolDefinition(
             name="stage_driver_update",
-            description="Stages a Windows 11 pnputil device driver installation command in the HITL approval queue.",
+            description="Stages a Windows 10/11 pnputil device driver installation command in the HITL approval queue.",
             input_schema={
                 "type": "object",
                 "properties": {
@@ -383,7 +536,7 @@ def register_system_inspector_tools(
             },
             category=ActionCategory.SYSTEM_MUTATION,
             risk_level=RiskLevel.HIGH,
-            risk_summary="Installs/updates a kernel-mode Windows 11 hardware driver via pnputil; may require reboot.",
+            risk_summary="Installs/updates a kernel-mode Windows 10/11 hardware driver via pnputil; may require reboot.",
             command_builder=_build_driver_cmd,
         )
     )

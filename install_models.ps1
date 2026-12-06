@@ -1,0 +1,322 @@
+# ==============================================================================
+# Agent-Tasker Automated Multi-Size AI Model Provisioner (Windows 10 & 11)
+# Compatible with Windows PowerShell 5.1+ and PowerShell 7+.
+# ==============================================================================
+param(
+    [ValidateSet("auto", "ultra_light", "laptop", "desktop", "workstation", "enthusiast", "all_sizes")]
+    [string]$ModelTier = "auto",
+    [ValidateSet("pack", "primary_only")]
+    [string]$InstallMode = "pack",
+    [switch]$SkipOllamaInstall,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = "Stop"
+
+# Ensure TLS 1.2 on Windows 10 PowerShell 5.1 for HTTPS downloads
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    # Ignore on platforms where SecurityProtocol is managed by OS
+}
+
+function Get-WindowsEditionInfo {
+    $ver = [System.Environment]::OSVersion.Version
+    $build = $ver.Build
+    $edition = "Windows 10"
+    if ($build -ge 22000) {
+        $edition = "Windows 11"
+    }
+    return @{
+        Edition = $edition
+        Build = $build
+        IsWin10 = ($build -lt 22000)
+        IsWin11 = ($build -ge 22000)
+    }
+}
+
+function Get-HardwareProfile {
+    $ramGb = 8.0
+    $cpuCores = [Environment]::ProcessorCount
+    $isLaptop = $false
+    $gpuName = "Integrated / CPU"
+    $vramGb = 0.0
+    $diskFreeGb = 50.0
+
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        if ($cs -and $cs.TotalPhysicalMemory) {
+            $ramGb = [math]::Round(($cs.TotalPhysicalMemory / 1GB), 2)
+        }
+    } catch {
+        # Fallback left at 8.0 GB
+    }
+
+    try {
+        $enc = Get-CimInstance -ClassName Win32_SystemEnclosure -ErrorAction Stop
+        $laptopTypes = @(8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32)
+        if ($enc -and $enc.ChassisTypes) {
+            foreach ($ct in $enc.ChassisTypes) {
+                if ($laptopTypes -contains [int]$ct) {
+                    $isLaptop = $true
+                    break
+                }
+            }
+        }
+    } catch {
+        # Ignore enclosure detection error
+    }
+
+    try {
+        $sysDrive = $env:SystemDrive
+        if (-not $sysDrive) { $sysDrive = "C:" }
+        $driveLetter = $sysDrive.TrimEnd(":")
+        $psDrive = Get-PSDrive -Name $driveLetter -ErrorAction Stop
+        if ($psDrive -and $psDrive.Free) {
+            $diskFreeGb = [math]::Round(($psDrive.Free / 1GB), 2)
+        }
+    } catch {
+        # Ignore disk probe error
+    }
+
+    # Prefer nvidia-smi for exact discrete GPU VRAM
+    $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
+    if ($nvidiaSmi) {
+        try {
+            $nvOut = & $nvidiaSmi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+            if ($LASTEXITCODE -eq 0 -and $nvOut) {
+                $firstLine = ($nvOut | Select-Object -First 1).ToString()
+                $parts = $firstLine.Split(",")
+                if ($parts.Count -ge 2) {
+                    $gpuName = $parts[0].Trim()
+                    $vramGb = [math]::Round(([double]$parts[1].Trim() / 1024.0), 2)
+                }
+            }
+        } catch {
+            # Fallback to registry/CIM below
+        }
+    }
+
+    if ($vramGb -le 0) {
+        try {
+            $regItems = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*" -ErrorAction SilentlyContinue
+            foreach ($r in $regItems) {
+                $bytes = 0.0
+                if ($r."HardwareInformation.qwMemorySize") {
+                    $bytes = [double]$r."HardwareInformation.qwMemorySize"
+                } elseif ($r."HardwareInformation.MemorySize") {
+                    $bytes = [double]$r."HardwareInformation.MemorySize"
+                }
+                $gb = [math]::Round(($bytes / 1GB), 2)
+                if ($gb -gt $vramGb) {
+                    $vramGb = $gb
+                    if ($r.DriverDesc) {
+                        $gpuName = $r.DriverDesc.ToString()
+                    }
+                }
+            }
+        } catch {
+            # Fallback to Win32_VideoController
+        }
+    }
+
+    if ($vramGb -le 0) {
+        try {
+            $vc = Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+            if ($vc) {
+                $gpuName = $vc.Name
+                if ($vc.AdapterRAM) {
+                    $vramGb = [math]::Round(([double]$vc.AdapterRAM / 1GB), 2)
+                }
+            }
+        } catch {
+            # Ignore
+        }
+    }
+
+    return @{
+        RamGb = $ramGb
+        CpuCores = $cpuCores
+        IsLaptop = $isLaptop
+        GpuName = $gpuName
+        VramGb = $vramGb
+        DiskFreeGb = $diskFreeGb
+    }
+}
+
+function Resolve-OllamaExecutable {
+    $cmd = Get-Command "ollama" -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"),
+        "C:\Program Files\Ollama\ollama.exe"
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) {
+            return $c
+        }
+    }
+    return $null
+}
+
+function Install-OllamaIfNeeded {
+    $exe = Resolve-OllamaExecutable
+    if ($exe) {
+        return $exe
+    }
+    if ($SkipOllamaInstall) {
+        Write-Host "[WARN] Ollama not found and -SkipOllamaInstall specified." -ForegroundColor Yellow
+        return $null
+    }
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] Would install Ollama automatically via winget / choco / OllamaSetup.exe." -ForegroundColor Yellow
+        return "ollama"
+    }
+
+    Write-Host "Ollama not detected. Installing Ollama locally..." -ForegroundColor Yellow
+    $installed = $false
+
+    $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Host "Attempting install via winget (Ollama.Ollama)..." -ForegroundColor Gray
+        & $winget.Source install --id Ollama.Ollama -e --silent --accept-package-agreements --accept-source-agreements
+        if ($LASTEXITCODE -eq 0) {
+            $installed = $true
+        }
+    }
+
+    if (-not $installed) {
+        $choco = Get-Command "choco" -ErrorAction SilentlyContinue
+        if ($choco) {
+            Write-Host "Attempting install via Chocolatey (ollama)..." -ForegroundColor Gray
+            & $choco.Source install ollama -y
+            if ($LASTEXITCODE -eq 0) {
+                $installed = $true
+            }
+        }
+    }
+
+    if (-not $installed) {
+        $setupPath = Join-Path $env:TEMP "OllamaSetup.exe"
+        Write-Host "Downloading official OllamaSetup.exe (works on Windows 10 & 11)..." -ForegroundColor Gray
+        Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath -UseBasicParsing
+        $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
+        if ($proc.ExitCode -eq 0) {
+            $installed = $true
+        }
+    }
+
+    # Refresh PATH in current session
+    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $env:Path = "$machinePath;$userPath"
+
+    $exe = Resolve-OllamaExecutable
+    if (-not $exe) {
+        Write-Host "[WARN] Ollama binary still not found on PATH after install attempt." -ForegroundColor Yellow
+    } else {
+        Write-Host "Ollama installed at: $exe" -ForegroundColor Green
+    }
+    return $exe
+}
+
+function Ensure-OllamaRunning {
+    param([string]$OllamaExe)
+    if ($DryRun) {
+        return $true
+    }
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2
+        if ($resp.StatusCode -eq 200) {
+            return $true
+        }
+    } catch {
+        # Not running yet
+    }
+
+    if (-not $OllamaExe -or -not (Test-Path $OllamaExe)) {
+        return $false
+    }
+
+    Write-Host "Starting Ollama background daemon..." -ForegroundColor Gray
+    Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden
+    for ($i = 0; $i -lt 25; $i++) {
+        Start-Sleep -Seconds 1
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2
+            if ($resp.StatusCode -eq 200) {
+                Write-Host "Ollama daemon is ready on http://127.0.0.1:11434" -ForegroundColor Green
+                return $true
+            }
+        } catch {
+            # Continue waiting
+        }
+    }
+    Write-Host "[WARN] Timed out waiting for Ollama API on port 11434." -ForegroundColor Yellow
+    return $false
+}
+
+function Get-RecommendedModelsFallback {
+    param($Hw, [string]$Tier, [string]$Mode)
+    $resolved = $Tier
+    if ($resolved -eq "auto") {
+        if ($Hw.VramGb -ge 22 -or ($Hw.RamGb -ge 60 -and $Hw.VramGb -ge 16)) {
+            $resolved = "enthusiast"
+        } elseif ($Hw.VramGb -ge 14 -or ($Hw.RamGb -ge 32 -and $Hw.VramGb -ge 10) -or $Hw.RamGb -ge 48) {
+            $resolved = "workstation"
+        } elseif ($Hw.VramGb -ge 7 -or ($Hw.RamGb -ge 24 -and -not $Hw.IsLaptop) -or $Hw.RamGb -ge 32) {
+            $resolved = "desktop"
+        } elseif ($Hw.RamGb -ge 7.5) {
+            $resolved = "laptop"
+        } else {
+            $resolved = "ultra_light"
+        }
+    }
+
+    $models = @("llama3.2:3b", "qwen2.5:1.5b")
+    switch ($resolved) {
+        "ultra_light" { $models = @("qwen2.5:1.5b", "llama3.2:1b") }
+        "laptop"      { $models = @("llama3.2:3b", "qwen2.5:1.5b", "phi3:mini") }
+        "desktop"     { $models = @("llama3.1:8b", "llama3.2:3b", "qwen2.5:7b") }
+        "workstation" { $models = @("qwen2.5:14b", "llama3.1:8b", "qwen2.5-coder:14b", "llama3.2:3b") }
+        "enthusiast"  { $models = @("qwen2.5:32b", "qwen2.5:14b", "llama3.1:8b", "llama3.2:3b") }
+        "all_sizes"   { $models = @("llama3.2:3b", "qwen2.5:1.5b", "llama3.1:8b", "qwen2.5:14b") }
+    }
+    if ($Mode -eq "primary_only") {
+        return @($models[0])
+    }
+    return $models
+}
+
+$osInfo = Get-WindowsEditionInfo
+$hw = Get-HardwareProfile
+$formFactor = "Desktop"
+if ($hw.IsLaptop) { $formFactor = "Laptop" }
+
+Write-Host "=== Agent-Tasker Multi-Size AI Model Provisioner ===" -ForegroundColor Cyan
+Write-Host ("OS: {0} (Build {1}) | Form Factor: {2} | CPU: {3} threads | RAM: {4} GB | GPU: {5} ({6} GB VRAM) | Free Disk: {7} GB" -f $osInfo.Edition, $osInfo.Build, $formFactor, $hw.CpuCores, $hw.RamGb, $hw.GpuName, $hw.VramGb, $hw.DiskFreeGb) -ForegroundColor Gray
+
+$ollamaExe = Install-OllamaIfNeeded
+$daemonUp = Ensure-OllamaRunning -OllamaExe $ollamaExe
+
+$venvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if (Test-Path $venvPython) {
+    $cliArgs = @("-m", "agent_tasker.cli", "models", "auto-install", "--tier", $ModelTier, "--mode", $InstallMode)
+    if ($DryRun) {
+        $cliArgs += "--dry-run"
+    }
+    & $venvPython @cliArgs
+} else {
+    $fallbackModels = Get-RecommendedModelsFallback -Hw $hw -Tier $ModelTier -Mode $InstallMode
+    Write-Host ("Fallback direct model pull plan: {0}" -f ($fallbackModels -join ", ")) -ForegroundColor Yellow
+    foreach ($m in $fallbackModels) {
+        if ($DryRun) {
+            Write-Host "[DRY-RUN] ollama pull $m" -ForegroundColor Gray
+        } elseif ($ollamaExe -and $daemonUp) {
+            Write-Host "Pulling $m ..." -ForegroundColor Cyan
+            & $ollamaExe pull $m
+        }
+    }
+}

@@ -23,6 +23,8 @@ class LLMClient:
             return {
                 "provider": "ollama",
                 "model": self.settings.ollama_model,
+                "fast_model": self.settings.ollama_fast_model,
+                "model_tier": self.settings.model_tier,
                 "endpoint": self.settings.ollama_base_url,
                 "local_first": True,
             }
@@ -38,7 +40,9 @@ class LLMClient:
             return {"provider": "gemini", "model": self.settings.gemini_model, "local_first": False}
         return {"provider": "heuristic", "model": "deterministic-planner-v1", "local_first": True}
 
-    async def complete_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
+    async def complete_json(
+        self, system_prompt: str, user_prompt: str, *, prefer_fast: bool = False
+    ) -> dict[str, Any] | None:
         """Attempt structured JSON completion from configured LLM; returns None if unavailable."""
         provider = self.settings.llm_provider
         if provider == "heuristic":
@@ -47,10 +51,15 @@ class LLMClient:
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 if provider == "ollama":
+                    target_model = (
+                        self.settings.ollama_fast_model
+                        if prefer_fast and self.settings.ollama_fast_model
+                        else self.settings.ollama_model
+                    )
                     resp = await client.post(
                         f"{self.settings.ollama_base_url.rstrip('/')}/api/chat",
                         json={
-                            "model": self.settings.ollama_model,
+                            "model": target_model,
                             "messages": [
                                 {"role": "system", "content": system_prompt},
                                 {"role": "user", "content": user_prompt},

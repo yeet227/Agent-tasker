@@ -22,8 +22,20 @@ class Settings(BaseSettings):
     llm_provider: Literal["ollama", "openai", "anthropic", "gemini", "heuristic"] = Field(
         default="ollama"
     )
+    # Local Ollama Settings (Automated Multi-Size Model Provisioning)
     ollama_base_url: str = Field(default="http://localhost:11434")
     ollama_model: str = Field(default="llama3.1:8b")
+    ollama_fast_model: str = Field(default="llama3.2:3b")
+    model_tier: Literal[
+        "auto",
+        "ultra_light",
+        "laptop",
+        "desktop",
+        "workstation",
+        "enthusiast",
+        "all_sizes",
+    ] = Field(default="auto")
+    auto_install_models: bool = Field(default=True)
 
     openai_api_key: str = Field(default="")
     openai_model: str = Field(default="gpt-4o-mini")
@@ -59,8 +71,10 @@ class Settings(BaseSettings):
     backoff_base_seconds: float = Field(default=1.0, ge=0.05)
     http_timeout_seconds: float = Field(default=12.0, ge=1.0)
 
-    # Windows 11 OS & HITL safety controls
-    target_os_profile: Literal["windows11", "auto"] = Field(default="windows11")
+    # Windows 10/11 OS & HITL safety controls
+    target_os_profile: Literal["windows", "windows10", "windows11", "auto"] = Field(
+        default="windows"
+    )
     hitl_execution_mode: Literal["dry_run", "live"] = Field(default="dry_run")
 
     # Web Server
