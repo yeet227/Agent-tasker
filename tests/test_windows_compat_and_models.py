@@ -199,6 +199,9 @@ def test_all_sizes_pack_and_disk_space_safety_guard(tmp_path) -> None:
     assert "qwen2.5:32b" not in all_plan["models_to_install"]
     assert "llama3.2:3b" in all_plan["models_to_install"]
     assert "llama3.1:8b" in all_plan["models_to_install"]
+    assert all_plan["primary_model"] == "llama3.1:8b"
+    assert all_plan["fast_model"] == "llama3.2:3b"
+    assert all_plan["primary_model"] != all_plan["fast_model"]
     assert len(all_plan["notes"]) >= 1
 
 
@@ -320,6 +323,10 @@ def test_start_scripts_cover_store_stub_and_ollama_fallbacks() -> None:
 
     assert "WindowsApps" in start_ps
     assert "install_models.ps1" in start_ps
+    assert "CurrentBuildNumber" in start_ps
+    assert "CurrentBuildNumber" in install_ps
+    assert "UTF8Encoding($false)" in start_ps
+    assert "Push-Location $PSScriptRoot" in start_ps
     assert "OllamaSetup.exe" in install_ps
     assert "choco" in install_ps and "winget" in install_ps
     assert "HardwareInformation.qwMemorySize" in install_ps

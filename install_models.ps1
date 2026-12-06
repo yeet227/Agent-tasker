@@ -21,8 +21,16 @@ try {
 }
 
 function Get-WindowsEditionInfo {
-    $ver = [System.Environment]::OSVersion.Version
-    $build = $ver.Build
+    $build = 0
+    try {
+        $regVal = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "CurrentBuildNumber" -ErrorAction Stop).CurrentBuildNumber
+        [void][int]::TryParse([string]$regVal, [ref]$build)
+    } catch {
+        $build = 0
+    }
+    if ($build -le 0) {
+        $build = [System.Environment]::OSVersion.Version.Build
+    }
     $edition = "Windows 10"
     if ($build -ge 22000) {
         $edition = "Windows 11"

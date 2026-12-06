@@ -23,7 +23,16 @@ try {
 }
 
 function Get-WindowsProfile {
-    $build = [System.Environment]::OSVersion.Version.Build
+    $build = 0
+    try {
+        $regVal = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "CurrentBuildNumber" -ErrorAction Stop).CurrentBuildNumber
+        [void][int]::TryParse([string]$regVal, [ref]$build)
+    } catch {
+        $build = 0
+    }
+    if ($build -le 0) {
+        $build = [System.Environment]::OSVersion.Version.Build
+    }
     if ($build -ge 22000) {
         return @{
             Name = "Windows 11"
@@ -90,9 +99,16 @@ function Set-EnvKey {
     if (-not $updated) {
         $out += "$Key=$Value"
     }
-    Set-Content -Path $FilePath -Value $out -Encoding UTF8
+    $targetPath = $FilePath
+    if (-not [System.IO.Path]::IsPathRooted($targetPath)) {
+        $targetPath = Join-Path (Get-Location).Path $targetPath
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($targetPath, [string[]]$out, $utf8NoBom)
 }
 
+Push-Location $PSScriptRoot
+try {
 $winInfo = Get-WindowsProfile
 Write-Host ("=== Agent-Tasker: Local-First Multi-Agent Assistant ({0}, Build {1}) ===" -f $winInfo.Name, $winInfo.Build) -ForegroundColor Cyan
 
@@ -184,4 +200,7 @@ if (Test-Path (Join-Path $frontendDir "package.json")) {
 if (-not $NoServe) {
     Write-Host "Starting Agent-Tasker Dashboard & API at http://127.0.0.1:8000 ..." -ForegroundColor Green
     & $venvPython -m agent_tasker.cli serve
+}
+} finally {
+    Pop-Location
 }

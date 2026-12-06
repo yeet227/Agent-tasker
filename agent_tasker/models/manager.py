@@ -554,8 +554,23 @@ class LocalModelManager:
                     )
                     break
 
-        primary_model = selected[0] if selected else spec["primary_model"]
-        if spec["fast_model"] in selected:
+        if resolved_tier == "all_sizes" and selected:
+            fitting_selected = [
+                m
+                for m in selected
+                if m in _MODEL_BY_NAME and self._model_fits_hardware(_MODEL_BY_NAME[m], hw)
+            ]
+            if fitting_selected:
+                primary_model = max(
+                    fitting_selected,
+                    key=lambda m: float(_MODEL_BY_NAME.get(m, {}).get("size_gb", 0.0)),
+                )
+            else:
+                primary_model = selected[0]
+        else:
+            primary_model = selected[0] if selected else spec["primary_model"]
+
+        if spec["fast_model"] in selected and spec["fast_model"] != primary_model:
             fast_model = spec["fast_model"]
         else:
             distinct = [m for m in selected if m != primary_model]
