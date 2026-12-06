@@ -1,4 +1,4 @@
-"""Human-in-the-Loop (HITL) execution gatekeeper blocking all SYSTEM_MUTATION actions."""
+"""Human-in-the-Loop (HITL) execution gatekeeper blocking SYSTEM_MUTATION actions with pre-flight restore points."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from agent_tasker.database import SQLiteStateStore
+from agent_tasker.guardrails.restore_point import RestorePointManager
 from agent_tasker.schemas import ActionCategory, RiskLevel
 
 
@@ -35,6 +36,9 @@ class HITLPendingResult:
     risk_level: str
     risk_summary: str
     message: str
+    sha256_checksum: str | None = None
+    publisher_signature: str | None = None
+    signature_verified: bool = False
 
 
 MutationExecutor = Callable[[dict[str, Any]], dict[str, Any]]
@@ -45,6 +49,7 @@ class HITLGatekeeper:
     Classifies tool execution into READ_ONLY (autonomous) vs SYSTEM_MUTATION (paused).
     Any SYSTEM_MUTATION tool call creates a PENDING_APPROVAL record in SQLite and blocks
     actual OS/file modification until explicitly approved via UI or CLI.
+    On approval, unconditionally creates a Pre-Flight Restore Point before running the mutation.
     """
 
     def __init__(
@@ -52,9 +57,16 @@ class HITLGatekeeper:
         store: SQLiteStateStore,
         *,
         execution_mode: str = "dry_run",
+        require_preflight_restore_point: bool = True,
+        os_profile: str = "windows11",
+        restore_manager: RestorePointManager | None = None,
     ) -> None:
         self.store = store
         self.execution_mode = execution_mode
+        self.require_preflight_restore_point = require_preflight_restore_point
+        self.restore_manager = restore_manager or RestorePointManager(
+            store=store, os_profile=os_profile, execution_mode=execution_mode
+        )
         self._executors: dict[str, MutationExecutor] = {}
 
     def register_mutation_executor(self, tool_name: str, executor: MutationExecutor) -> None:
@@ -71,6 +83,9 @@ class HITLGatekeeper:
         risk_summary: str,
         risk_level: RiskLevel = RiskLevel.MEDIUM,
         arguments: dict[str, Any] | None = None,
+        sha256_checksum: str | None = None,
+        publisher_signature: str | None = None,
+        signature_verified: bool = False,
     ) -> HITLPendingResult:
         approval_id = str(uuid4())
         self.store.create_hitl_request(
@@ -84,6 +99,9 @@ class HITLGatekeeper:
             risk_level=risk_level.value,
             risk_summary=risk_summary,
             arguments=arguments or {},
+            sha256_checksum=sha256_checksum,
+            publisher_signature=publisher_signature,
+            signature_verified=signature_verified,
         )
         self.store.add_log(
             level="WARNING",
@@ -97,6 +115,8 @@ class HITLGatekeeper:
                 "tool_name": tool_name,
                 "risk_level": risk_level.value,
                 "exact_command": exact_command,
+                "sha256_checksum": sha256_checksum,
+                "signature_verified": signature_verified,
             },
         )
         return HITLPendingResult(
@@ -108,6 +128,9 @@ class HITLGatekeeper:
             risk_level=risk_level.value,
             risk_summary=risk_summary,
             message="Execution paused by HITL gatekeeper. Explicit user approval required.",
+            sha256_checksum=sha256_checksum,
+            publisher_signature=publisher_signature,
+            signature_verified=signature_verified,
         )
 
     def approve_request(self, approval_id: str) -> dict[str, Any]:
@@ -120,6 +143,20 @@ class HITLGatekeeper:
         tool_name = req["tool_name"]
         exact_command = req["exact_command"]
         arguments = req.get("arguments", {})
+
+        # Pre-Flight Restore Point Hook before any SYSTEM_MUTATION executes
+        restore_point_id: str | None = None
+        rollback_command: str | None = None
+        if self.require_preflight_restore_point:
+            rp = self.restore_manager.create_preflight_restore_point(
+                approval_id=approval_id,
+                task_id=req["task_id"],
+                tool_name=tool_name,
+                exact_command=exact_command,
+                arguments=arguments,
+            )
+            restore_point_id = rp["id"]
+            rollback_command = rp["rollback_command"]
 
         if self.execution_mode == "live" and tool_name in self._executors:
             result = self._executors[tool_name](arguments)
@@ -135,20 +172,22 @@ class HITLGatekeeper:
             output = (proc.stdout or "") + (proc.stderr or "")
             output = output.strip() or f"Command exited with code {proc.returncode}"
         else:
-            # Safe dry-run verification mode (default in .env.example)
             if tool_name in self._executors and arguments.get("allow_dry_run_executor"):
                 result = self._executors[tool_name](arguments)
                 output = result.get("output", "")
             else:
                 output = (
-                    f"[HITL APPROVED - DRY_RUN VERIFIED] Command authorized by user and logged: "
-                    f"`{exact_command}`"
+                    f"[HITL APPROVED - DRY_RUN VERIFIED] Pre-flight restore point "
+                    f"[{restore_point_id[:8] if restore_point_id else 'none'}] created. "
+                    f"Command authorized: `{exact_command}`"
                 )
 
         updated = self.store.resolve_hitl_request(
             approval_id=approval_id,
             status="APPROVED",
             execution_output=output,
+            restore_point_id=restore_point_id,
+            rollback_command=rollback_command,
         )
         self.store.add_log(
             level="INFO",
@@ -157,7 +196,12 @@ class HITLGatekeeper:
             task_id=req["task_id"],
             subtask_id=req.get("subtask_id"),
             worker_id=req["worker_id"],
-            metadata={"approval_id": approval_id, "execution_output": output},
+            metadata={
+                "approval_id": approval_id,
+                "restore_point_id": restore_point_id,
+                "rollback_command": rollback_command,
+                "execution_output": output,
+            },
         )
         return updated  # type: ignore[return-value]
 
@@ -184,3 +228,12 @@ class HITLGatekeeper:
             metadata={"approval_id": approval_id, "reason": reason},
         )
         return updated  # type: ignore[return-value]
+
+    def rollback_request(self, approval_id: str) -> dict[str, Any]:
+        req = self.store.get_hitl_request(approval_id)
+        if not req:
+            raise KeyError(f"HITL request '{approval_id}' not found")
+        restore_id = req.get("restore_point_id")
+        if not restore_id:
+            raise ValueError(f"HITL request '{approval_id}' has no linked pre-flight restore point")
+        return self.restore_manager.execute_rollback(restore_id)

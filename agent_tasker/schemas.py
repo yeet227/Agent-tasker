@@ -1,4 +1,4 @@
-"""Strict Pydantic communication contracts matching AGENTS.md."""
+"""Strict Pydantic communication contracts matching AGENTS.md (Pass 2)."""
 
 from __future__ import annotations
 
@@ -51,11 +51,18 @@ class RiskLevel(str, Enum):
 class SubtaskSpecSchema(BaseModel):
     subtask_id: str = Field(default_factory=lambda: str(uuid4()))
     task_id: str
-    worker_type: Literal["web_researcher", "link_mapper", "system_inspector"]
+    worker_type: Literal[
+        "web_researcher",
+        "playwright_browser",
+        "link_mapper",
+        "system_inspector",
+        "verifier_agent",
+    ]
     title: str
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     fallback_targets: list[str] = Field(default_factory=list)
+    strategy: str | None = None
 
 
 class TaskAssignmentSchema(BaseModel):
@@ -82,6 +89,7 @@ class WorkerResultSchema(BaseModel):
     worker_type: str
     title: str
     status: SubtaskStatus
+    strategy: str | None = None
     output: dict[str, Any] = Field(default_factory=dict)
     fallback_used: bool = False
     fallback_history: list[AdaptiveFallbackEventSchema] = Field(default_factory=list)
@@ -100,6 +108,57 @@ class HITLApprovalRequestSchema(BaseModel):
     risk_summary: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     status: HITLStatus = HITLStatus.PENDING_APPROVAL
+    sha256_checksum: str | None = None
+    publisher_signature: str | None = None
+    signature_verified: bool = False
+    restore_point_id: str | None = None
+    rollback_command: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     resolved_at: str | None = None
     execution_output: str | None = None
+
+
+class VerificationReportSchema(BaseModel):
+    target_id: str
+    verification_type: Literal["RESEARCH_CLAIMS", "UPDATE_INTEGRITY"]
+    status: Literal[
+        "VERIFIED",
+        "PARTIAL",
+        "FLAGGED",
+        "CHECKSUM_MISMATCH",
+        "SIGNATURE_INVALID",
+    ]
+    confidence: float = 1.0
+    sha256_actual: str | None = None
+    sha256_expected: str | None = None
+    publisher_signature: str | None = None
+    signature_verified: bool = False
+    verified_claims: list[str] = Field(default_factory=list)
+    unverified_claims: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class EpisodicPlaybookSchema(BaseModel):
+    playbook_id: str = Field(default_factory=lambda: str(uuid4()))
+    slug: str
+    title: str
+    trigger_pattern: str
+    obstacle_type: str
+    workaround_steps: list[str] = Field(default_factory=list)
+    success_count: int = 1
+    markdown_path: str
+    json_path: str
+
+
+class RestorePointSchema(BaseModel):
+    restore_point_id: str = Field(default_factory=lambda: str(uuid4()))
+    approval_id: str
+    task_id: str
+    description: str
+    os_profile: str = "windows11"
+    snapshot_command: str
+    rollback_command: str
+    status: Literal["CREATED", "ROLLED_BACK", "FAILED"] = "CREATED"
+    created_at: str = Field(default_factory=utc_now_iso)
+    rolled_back_at: str | None = None
+    rollback_output: str | None = None

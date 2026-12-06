@@ -166,6 +166,7 @@ class WebResearcherService:
         query: str = "",
         url: str | None = None,
         fallback_targets: list[str] | None = None,
+        strategy: str = "general",
         context: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         ctx = context or ToolExecutionContext()
@@ -173,13 +174,27 @@ class WebResearcherService:
         if url:
             targets.append(url)
         elif query:
-            # Build legitimate public documentation / Wikipedia summary targets
             slug = quote(query.strip().replace(" ", "_"))
-            targets.append(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}")
+            if strategy == "github_repos":
+                q_encoded = quote(query.strip())
+                targets.append(
+                    f"https://api.github.com/search/repositories?q={q_encoded}&per_page=3"
+                )
+            elif strategy == "web_archives":
+                domain_hint = "https://learn.microsoft.com/en-us/windows/package-manager/winget/"
+                if "mcp" in query.lower() or "protocol" in query.lower():
+                    domain_hint = "https://modelcontextprotocol.io/introduction"
+                targets.append(
+                    f"https://archive.org/wayback/available?url={quote(domain_hint, safe='')}"
+                )
+            elif strategy == "search_operators":
+                core = quote(query.strip().split()[0])
+                targets.append(f"https://en.wikipedia.org/api/rest_v1/page/summary/{core}")
+            else:
+                targets.append(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}")
 
         candidate_fallbacks = list(fallback_targets or [])
         if url:
-            # Legitimate public archive API fallback
             candidate_fallbacks.append(f"https://archive.org/wayback/available?url={quote(url, safe='')}")
         if query and not any("wikipedia.org" in t for t in candidate_fallbacks):
             candidate_fallbacks.append(
@@ -193,13 +208,40 @@ class WebResearcherService:
 
         primary = targets[0] if targets else query
         try:
-            doc_type, title, text = await self._fetch_and_parse(
-                primary, task_id=ctx.task_id, worker_id=ctx.worker_id
-            )
-            sources.append(primary)
-            extracted_sections.append(
-                {"url": primary, "title": title, "doc_type": doc_type, "excerpt": text[:1600]}
-            )
+            if "archive.org/wayback/available" in primary:
+                wb_resp = await self.request_manager.get(
+                    primary, task_id=ctx.task_id, worker_id=ctx.worker_id
+                )
+                if wb_resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {wb_resp.status_code}")
+                wb_data = json.loads(wb_resp.text)
+                snapshot = (
+                    wb_data.get("archived_snapshots", {})
+                    .get("closest", {})
+                    .get("url")
+                )
+                if not snapshot:
+                    raise RuntimeError("WAYBACK_NO_SNAPSHOT")
+                doc_type, title, text = await self._fetch_and_parse(
+                    snapshot, task_id=ctx.task_id, worker_id=ctx.worker_id
+                )
+                sources.append(snapshot)
+                extracted_sections.append(
+                    {
+                        "url": snapshot,
+                        "title": f"{title} (Archive Strategy)",
+                        "doc_type": doc_type,
+                        "excerpt": text[:1600],
+                    }
+                )
+            else:
+                doc_type, title, text = await self._fetch_and_parse(
+                    primary, task_id=ctx.task_id, worker_id=ctx.worker_id
+                )
+                sources.append(primary)
+                extracted_sections.append(
+                    {"url": primary, "title": title, "doc_type": doc_type, "excerpt": text[:1600]}
+                )
         except RobotsTxtDisallowedError as exc:
             primary_obstacle = f"ROBOTS_TXT_DISALLOW ({exc})"
         except Exception as exc:
@@ -209,7 +251,6 @@ class WebResearcherService:
             recovered = False
             for alt in candidate_fallbacks:
                 try:
-                    # Handle Wayback Machine availability JSON indirection
                     if "archive.org/wayback/available" in alt:
                         wb_resp = await self.request_manager.get(
                             alt, task_id=ctx.task_id, worker_id=ctx.worker_id
@@ -271,13 +312,12 @@ class WebResearcherService:
                     continue
 
             if not recovered:
-                # Final deterministic legitimate fallback: local cached reference corpus
                 kb = _pick_offline_kb_entry(f"{query} {primary}")
                 sources.append(kb["source_url"])
                 extracted_sections.append(
                     {
                         "url": kb["source_url"],
-                        "title": f"{kb['title']} (Cached Reference Fallback)",
+                        "title": f"{kb['title']} ({strategy} Fallback)",
                         "doc_type": "CACHED_DOC",
                         "excerpt": kb["body"],
                     }
@@ -293,7 +333,7 @@ class WebResearcherService:
                 )
                 fallback_history.append(ev.model_dump())
 
-        report_lines = [f"### Research Findings: {query or primary}"]
+        report_lines = [f"### Research Findings ({strategy}): {query or primary}"]
         if fallback_history:
             report_lines.append(
                 f"> **Adaptive Fallback Activated:** Primary target `{primary}` failed "
@@ -306,6 +346,7 @@ class WebResearcherService:
 
         return {
             "summary": "\n".join(report_lines),
+            "strategy": strategy,
             "sources": sources,
             "sections": extracted_sections,
             "fallback_used": len(fallback_history) > 0,
@@ -333,6 +374,7 @@ def register_web_researcher_tools(
                 "properties": {
                     "query": {"type": "string", "description": "Research topic or search query."},
                     "url": {"type": "string", "description": "Optional explicit target URL or PDF URL."},
+                    "strategy": {"type": "string", "description": "Discovery strategy tag."},
                     "fallback_targets": {
                         "type": "array",
                         "items": {"type": "string"},

@@ -1,4 +1,4 @@
-"""FastAPI server exposing orchestration, MCP tools, link graphs, system inspector, and HITL queue."""
+"""FastAPI server exposing Pass 1 + Pass 2 orchestration, memory, watchers, restore points, governor, and HITL queue."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field
 from agent_tasker.agents.supervisor import SupervisorOrchestrator
 from agent_tasker.config import Settings, get_settings
 from agent_tasker.tools.mcp_registry import ToolExecutionContext
+from agent_tasker.watchers.inbox_watcher import InboxFolderWatcher
+from agent_tasker.watchers.scheduler import BackgroundSchedulerDaemon
 
 
 class CreateTaskRequest(BaseModel):
@@ -42,9 +44,47 @@ class MCPCallRequest(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class UpdateGovernorRequest(BaseModel):
+    max_concurrent_workers: int | None = Field(default=None, ge=1, le=32)
+    max_ram_usage_percent: float | None = Field(default=None, ge=10.0, le=99.0)
+    max_vram_usage_percent: float | None = Field(default=None, ge=10.0, le=99.0)
+    per_task_token_budget: int | None = Field(default=None, ge=500, le=500000)
+
+
+class CreateJobRequest(BaseModel):
+    name: str
+    interval_seconds: int = Field(default=3600, ge=60)
+    goal: str
+    cron_description: str = Field(default="Custom recurring schedule")
+
+
+class DropInboxFileRequest(BaseModel):
+    filename: str
+    content: str
+    auto_scan: bool = Field(default=True)
+
+
+class VerifyUpdateRequest(BaseModel):
+    artifact_name: str
+    expected_sha256: str | None = None
+    publisher: str | None = None
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     orchestrator = SupervisorOrchestrator(settings=cfg)
+    inbox_watcher = InboxFolderWatcher(
+        inbox_dir=cfg.watched_inbox_dir,
+        store=orchestrator.store,
+        knowledge_graph=orchestrator.knowledge_graph,
+        vault_exporter=orchestrator.vault_exporter,
+    )
+    scheduler = BackgroundSchedulerDaemon(
+        store=orchestrator.store,
+        orchestrator=orchestrator,
+        inbox_watcher=inbox_watcher,
+        enabled=cfg.enable_background_daemons,
+    )
     background_tasks: set[asyncio.Task[Any]] = set()
 
     @asynccontextmanager
@@ -53,20 +93,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             level="INFO",
             event_type="SYSTEM_BOOT",
             message=(
-                f"Agent-Tasker v1 initialized (OS profile={cfg.target_os_profile}, "
+                f"Agent-Tasker v2 initialized (OS profile={cfg.target_os_profile}, "
                 f"rate_limit=1req/{cfg.per_domain_rate_limit_seconds}s, "
-                f"hitl_mode={cfg.hitl_execution_mode})"
+                f"hitl_mode={cfg.hitl_execution_mode}, daemons={cfg.enable_background_daemons})"
             ),
             worker_id="supervisor",
         )
-        yield
+        scheduler.start()
+        try:
+            yield
+        finally:
+            await scheduler.stop()
 
     app = FastAPI(
-        title="Agent-Tasker (Windows 11 Local Multi-Agent Assistant)",
-        version="1.0.0",
+        title="Agent-Tasker v2 (Windows 11 Local Multi-Agent Assistant)",
+        version="2.0.0",
         lifespan=lifespan,
     )
     app.state.orchestrator = orchestrator
+    app.state.inbox_watcher = inbox_watcher
+    app.state.scheduler = scheduler
 
     app.add_middleware(
         CORSMiddleware,
@@ -82,17 +128,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         active_workers = sum(1 for s in subtasks if s["status"] == "RUNNING")
         pending_hitl = len(orchestrator.store.list_hitl_requests(status="PENDING_APPROVAL"))
         return {
-            "version": "1.0.0",
+            "version": "2.0.0",
             "llm": orchestrator.llm.active_provider_info(),
             "max_concurrent_workers": cfg.max_concurrent_workers,
             "active_workers": active_workers,
             "pending_hitl_count": pending_hitl,
+            "governor": orchestrator.governor.snapshot(orchestrator.credential_proxy),
             "guardrails": {
                 "per_domain_rate_limit_seconds": cfg.per_domain_rate_limit_seconds,
                 "strict_robots_txt": cfg.strict_robots_txt,
                 "user_agent": cfg.user_agent,
                 "target_os_profile": cfg.target_os_profile,
                 "hitl_execution_mode": cfg.hitl_execution_mode,
+                "require_preflight_restore_point": cfg.require_preflight_restore_point,
             },
         }
 
@@ -118,7 +166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/workers")
     async def list_workers() -> list[dict[str, Any]]:
-        return orchestrator.store.list_subtasks(limit=60)
+        return orchestrator.store.list_subtasks(limit=80)
 
     @app.get("/api/logs")
     async def list_logs(
@@ -162,7 +210,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await orchestrator.registry.call_tool(
             payload.tool_name,
             payload.arguments,
-            context=ToolExecutionContext(task_id="system-inspector-ui", worker_id="worker-system_inspector-ui"),
+            context=ToolExecutionContext(
+                task_id="system-inspector-ui", worker_id="worker-system_inspector-ui"
+            ),
         )
 
     @app.get("/api/hitl")
@@ -182,6 +232,133 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return orchestrator.hitl.reject_request(approval_id, reason=payload.reason)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/hitl/{approval_id}/rollback")
+    async def rollback_hitl(approval_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.hitl.rollback_request(approval_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---- Pass 2: Pre-Flight Restore Points & Verifier ----
+
+    @app.get("/api/restore-points")
+    async def list_restore_points() -> list[dict[str, Any]]:
+        return orchestrator.store.list_restore_points(limit=100)
+
+    @app.post("/api/restore-points/{restore_id}/rollback")
+    async def trigger_rollback(restore_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.restore_manager.execute_rollback(restore_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/verifier/check-update")
+    async def verify_update_integrity(payload: VerifyUpdateRequest) -> dict[str, Any]:
+        res = await orchestrator.registry.call_tool(
+            "verify_update_integrity",
+            {
+                "artifact_name": payload.artifact_name,
+                "expected_sha256": payload.expected_sha256,
+                "publisher": payload.publisher,
+            },
+            context=ToolExecutionContext(task_id="verifier-ui", worker_id="verifier-critic"),
+        )
+        return res["result"]
+
+    # ---- Pass 2: Swarm Resource & Secret Governor ----
+
+    @app.get("/api/governor")
+    async def get_governor() -> dict[str, Any]:
+        return orchestrator.governor.snapshot(orchestrator.credential_proxy)
+
+    @app.post("/api/governor")
+    async def update_governor(payload: UpdateGovernorRequest) -> dict[str, Any]:
+        if payload.max_concurrent_workers is not None:
+            cfg.max_concurrent_workers = payload.max_concurrent_workers
+        if payload.max_ram_usage_percent is not None:
+            cfg.max_ram_usage_percent = payload.max_ram_usage_percent
+        if payload.max_vram_usage_percent is not None:
+            cfg.max_vram_usage_percent = payload.max_vram_usage_percent
+        if payload.per_task_token_budget is not None:
+            cfg.per_task_token_budget = payload.per_task_token_budget
+        return orchestrator.governor.snapshot(orchestrator.credential_proxy)
+
+    # ---- Pass 2: Vector Knowledge Graph, Episodic Playbooks & Markdown Vault ----
+
+    @app.get("/api/memory/search")
+    async def search_memory(q: str = "", top_k: int = 8) -> dict[str, Any]:
+        overview = orchestrator.knowledge_graph.get_graph_overview()
+        results = (
+            orchestrator.knowledge_graph.semantic_search(q, top_k=top_k) if q.strip() else []
+        )
+        return {"query": q, "results": results, "overview": overview}
+
+    @app.get("/api/memory/playbooks")
+    async def list_playbooks() -> list[dict[str, Any]]:
+        return orchestrator.playbooks.list_playbooks()
+
+    @app.get("/api/memory/vault")
+    async def list_vault() -> list[dict[str, Any]]:
+        return orchestrator.vault_exporter.list_vault_files()
+
+    @app.post("/api/memory/vault/export/{task_id}")
+    async def export_task_vault(task_id: str) -> dict[str, Any]:
+        task = orchestrator.store.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return orchestrator.vault_exporter.export_task_to_vault(
+            task,
+            verification_report=task.get("summary", {}).get("verification"),
+        )
+
+    # ---- Pass 2: Background Scheduler & Watched inbox/ ----
+
+    @app.get("/api/watchers/jobs")
+    async def list_scheduled_jobs() -> list[dict[str, Any]]:
+        return orchestrator.store.list_scheduled_jobs()
+
+    @app.post("/api/watchers/jobs")
+    async def create_scheduled_job(payload: CreateJobRequest) -> dict[str, Any]:
+        return scheduler.create_job(
+            name=payload.name,
+            interval_seconds=payload.interval_seconds,
+            goal=payload.goal,
+            cron_description=payload.cron_description,
+        )
+
+    @app.post("/api/watchers/jobs/{job_id}/run")
+    async def run_scheduled_job_now(job_id: str) -> dict[str, Any]:
+        try:
+            return await scheduler.run_job_now(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/watchers/jobs/{job_id}/toggle")
+    async def toggle_scheduled_job(job_id: str, enabled: bool = True) -> dict[str, Any]:
+        job = orchestrator.store.toggle_scheduled_job(job_id, enabled)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
+
+    @app.get("/api/watchers/inbox")
+    async def list_inbox_items() -> list[dict[str, Any]]:
+        return orchestrator.store.list_inbox_items()
+
+    @app.post("/api/watchers/inbox/drop")
+    async def drop_inbox_file(payload: DropInboxFileRequest) -> dict[str, Any]:
+        dropped_path = inbox_watcher.drop_sample_file(payload.filename, payload.content)
+        processed = inbox_watcher.scan_and_process_once() if payload.auto_scan else []
+        return {"dropped_path": str(dropped_path), "processed": processed}
+
+    @app.post("/api/watchers/inbox/scan")
+    async def scan_inbox_now() -> dict[str, Any]:
+        processed = inbox_watcher.scan_and_process_once()
+        return {"processed_count": len(processed), "processed": processed}
+
+    # ---- MCP Discovery & Invocation ----
 
     @app.get("/api/mcp/tools")
     async def list_mcp_tools() -> dict[str, Any]:

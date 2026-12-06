@@ -1,158 +1,163 @@
 # AGENTS.md — Agent-Tasker Multi-Agent Architecture, Schemas & Safety Rules
 
-> **Version:** 1.0.0 (Pass 1 — Local-First Windows 11 Foundation)  
-> **Orchestration Pattern:** Supervisor–Worker (LangGraph + Model Context Protocol [MCP])  
-> **Primary Target OS:** Windows 11 Desktop (`winget`, `pnputil`, CIM/PowerShell), with cross-platform adapters for Linux (`apt`/`fwupdmgr`) and macOS (`brew`).
+> **Version:** 2.0.0 (Pass 2 — Multi-Strategy Swarming, Compounding Memory & Hardware Safeguards)  
+> **Orchestration Pattern:** Supervisor–Worker Swarm (LangGraph + Model Context Protocol [MCP])  
+> **Primary Target OS:** Windows 11 Desktop (`winget`, `pnputil`, `Checkpoint-Computer`, CIM/PowerShell), with cross-platform adapters for Linux (`apt`/`fwupdmgr`) and macOS (`brew`).
 
 ---
 
 ## 1. Agent Roles & Responsibilities
 
-### 1.1 `SupervisorAgent`
+### 1.1 `SupervisorAgent` (Parallel Discovery Swarm Orchestrator)
 - **Role:** Primary orchestrator and planner built on a LangGraph `StateGraph`.
 - **Responsibilities:**
-  1. **Ethical Gatekeeping:** Routes every incoming natural-language prompt through `EthicalGuardrailEngine` before planning or spawning workers.
-  2. **Lateral Task Spreading:** Decomposes open-ended user goals into independent, parallelizable subtasks (`SubtaskSpecSchema`) assigned across specialist workers, strictly bounded by `MAX_CONCURRENT_WORKERS` (`asyncio.Semaphore`).
-  3. **Adaptive Fallback Oversight:** Monitors worker obstacles (`HTTP 403/404`, paywalls, `robots.txt` restrictions, command failures), logs fallback transitions, and ensures workers attempt legitimate alternative sources before reporting failure.
-  4. **State Persistence & Aggregation:** Persists all task graphs, subtask statuses, live telemetry logs, link graphs, and pending Human-in-the-Loop (HITL) requests to the shared SQLite state store (`agent_tasker.db`).
+  1. **Ethical & Secret Gatekeeping:** Routes every incoming prompt through `EthicalGuardrailEngine` and `SecretCredentialProxy` before planning or spawning workers.
+  2. **Swarm Resource Governance:** Checks `SwarmResourceGovernor` (RAM %, VRAM %, per-task token budget, and `MAX_CONCURRENT_WORKERS` semaphore) prior to dispatching workers.
+  3. **Episodic Playbook Lookup:** Checks `PlaybookMemoryStore` for matching proven workarounds before decomposing a goal.
+  4. **Parallel Discovery Swarm (4-Strategy Lateral Spreading):** On complex research goals, spawns up to 4 concurrent discovery workers with distinct strategies:
+     - **Worker A (`official_docs`):** Official vendor documentation & REST APIs (`learn.microsoft.com`, `modelcontextprotocol.io`, Wikipedia REST API).
+     - **Worker B (`github_repos`):** GitHub & open repositories (`github.com`, release manifests, open-source READMEs).
+     - **Worker C (`web_archives`):** Wayback Machine & web archives (`archive.org/wayback/available`).
+     - **Worker D (`search_operators`):** Targeted search operator queries (`site:`, `filetype:pdf`, structured queries) or Playwright JS rendering.
+     - Merges and deduplicates findings across all strategies ranked by source confidence and cross-worker corroboration.
+  5. **Verification, Knowledge Graph & Vault Sync:** Routes merged outputs through `VerifierCriticAgent`, indexes documents/entities into `LocalVectorKnowledgeGraph`, saves proven fallback paths into `PlaybookMemoryStore`, and exports Obsidian/VS Code Markdown notes via `MarkdownVaultExporter`.
 
 ### 1.2 `WebResearcherWorker` (`worker_type: "web_researcher"`)
-- **Role:** Rate-limited web search, HTML/PDF extraction, and structured synthesis specialist.
+- **Role:** Multi-strategy web search, HTML/PDF extraction, and structured synthesis specialist.
 - **MCP Tools:** `search_and_extract_web` (`READ_ONLY`).
 - **Behavior:**
-  - Executes outbound HTTP requests exclusively through `OutboundRequestManager`.
-  - Strips scripts, styles, and boilerplate from HTML (`BeautifulSoup`), or parses PDF streams (`pypdf`).
-  - Synthesizes clean Markdown reports citing exact source URLs.
-  - **Adaptive Fallback Reasoning:** When a target returns `404`, `403`, paywall status (`402`), or `RobotsTxtDisallowedError`, logs `FALLBACK_TRIGGERED` and transitions autonomously to legitimate public alternatives (Wayback Machine Availability API `archive.org/wayback/available`, official documentation hubs, or curated offline knowledge corpus when offline).
+  - Executes outbound HTTP requests exclusively through `OutboundRequestManager` (1 req/2s/domain, `robots.txt`, custom User-Agent, 429/503 backoff).
+  - Supports strategy tagging (`official_docs`, `github_repos`, `web_archives`, `search_operators`) and autonomous adaptive fallback (`FALLBACK_TRIGGERED`).
 
-### 1.3 `LinkMapperWorker` (`worker_type: "link_mapper"`)
+### 1.3 `PlaywrightBrowserWorker` (`worker_type: "playwright_browser"`)
+- **Role:** Sandboxed, rate-limited headless browser renderer for JavaScript-heavy web applications.
+- **MCP Tools:** `render_dynamic_page` (`READ_ONLY`).
+- **Behavior:**
+  - Enforces `SecretCredentialProxy` (never accesses host browser profiles, cookies, or `Local State`) and `OutboundRequestManager` (`robots.txt` + 1 req/2s/domain slot acquisition) before launching an ephemeral, cookie-less Playwright Chromium context (`accept_downloads=False`, `service_workers="block"`).
+  - Falls back cleanly to rate-limited HTTP DOM/JSON-LD extraction if browser binaries are unavailable in offline or headless setups.
+
+### 1.4 `LinkMapperWorker` (`worker_type: "link_mapper"`)
 - **Role:** Domain topology crawler and interactive link-graph builder.
 - **MCP Tools:** `map_domain_links` (`READ_ONLY`).
 - **Behavior:**
-  - Crawls target domains starting from a seed URL up to a bounded depth/page limit (`max_pages`) via `OutboundRequestManager`.
-  - Extracts `<a href="...">` references, normalizes URLs, classifies links as `internal` vs. `external`, calculates `in_degree` and `out_degree`, and persists structured `nodes` and `edges` to the `link_graphs` SQLite table for interactive UI rendering.
-  - Falls back to cached/reference site topology when external targets reject crawlers or network access is restricted.
+  - Crawls target domains via `OutboundRequestManager`, classifies `internal` vs. `external` links, calculates node degrees, and persists entities/edges to both `link_graphs` and the persistent `kg_relationships` Knowledge Graph.
 
-### 1.4 `SystemInspectorWorker` (`worker_type: "system_inspector"`)
-- **Role:** Windows 11 local OS health, package, and device driver auditor.
+### 1.5 `SystemInspectorWorker` (`worker_type: "system_inspector"`) & `MaintenanceAgent`
+- **Role:** Windows 11 local OS health, package, and device driver auditor + Pre-Flight Restore Point protector.
 - **MCP Tools:**
   - Autonomous (`READ_ONLY`): `inspect_os_health`, `inspect_installed_packages`, `inspect_device_drivers`.
   - Gated (`SYSTEM_MUTATION`): `stage_package_update`, `stage_driver_update`, `stage_file_modification`.
 - **Behavior:**
-  - Inspects CPU, RAM, disk utilization (`psutil`), Windows 11 OS build, outdated packages (`winget upgrade --include-unknown`), and signed PnP drivers (`pnputil /enum-devices /problem`, `Win32_PnPSignedDriver`).
-  - Adapts automatically to Linux (`apt list --upgradable`, `fwupdmgr get-devices`) or macOS (`brew outdated`) when running outside Windows 11, while maintaining Windows 11 command generation when `TARGET_OS_PROFILE=windows11`.
-  - **Never** runs updates directly: drafts exact remediation commands (`winget upgrade ...`, `pnputil /add-driver ... /install`) and routes them through `HITLGatekeeper` for explicit human click approval.
+  - Inspects CPU, RAM, disk (`psutil`), outdated packages (`winget upgrade --include-unknown`), and signed PnP drivers (`pnputil`, `Win32_PnPSignedDriver`).
+  - **Pre-Flight Restore Point Hook:** Whenever a `SYSTEM_MUTATION` is approved by the user, `RestorePointManager` unconditionally creates a pre-flight OS restore point (`Checkpoint-Computer` on Windows 11, or file backup snapshot for file mutations) and attaches a one-click rollback command before executing the mutation.
+
+### 1.6 `VerifierCriticAgent` (`worker_type: "verifier_agent"`)
+- **Role:** Pre-delivery accuracy, checksum, and digital signature auditor.
+- **MCP Tools:** `verify_research_claims`, `verify_update_integrity` (`READ_ONLY`).
+- **Behavior:**
+  - Audits synthesized research claims against retrieved source excerpts (`grounding_score`, `verified_claims`, `unverified_claims`).
+  - Verifies SHA-256 checksums (`hashlib.sha256`) and publisher digital signatures (`Authenticode` / trusted publisher authorities) on proposed Windows 11 driver and software updates. Flags `CHECKSUM_MISMATCH` or `SIGNATURE_INVALID` immediately.
 
 ---
 
 ## 2. Communication Schemas (JSON / Pydantic Contracts)
 
-All inter-agent messages, tool invocations, and SQLite state payloads conform to strict Pydantic schemas:
+All Pass 1 schemas (`TaskAssignmentSchema`, `SubtaskSpecSchema`, `WorkerResultSchema`, `AdaptiveFallbackEventSchema`, `MCPToolCallSchema`, `HITLApprovalRequestSchema`) are preserved and extended with Pass 2 contracts:
 
-### 2.1 `TaskAssignmentSchema`
+### 2.1 `VerificationReportSchema`
 ```json
 {
-  "task_id": "uuid-v4",
-  "goal": "string (plain-English user goal)",
-  "status": "PENDING | RUNNING | WAITING_APPROVAL | COMPLETED | BLOCKED | FAILED",
-  "max_concurrency": 4,
-  "subtasks": ["SubtaskSpecSchema"],
-  "created_at": "ISO-8601 UTC timestamp"
+  "target_id": "string (task_id or approval_id)",
+  "verification_type": "RESEARCH_CLAIMS | UPDATE_INTEGRITY",
+  "status": "VERIFIED | PARTIAL | FLAGGED | CHECKSUM_MISMATCH | SIGNATURE_INVALID",
+  "confidence": 0.94,
+  "sha256_actual": "string | null",
+  "sha256_expected": "string | null",
+  "publisher_signature": "CN=Microsoft Corporation",
+  "signature_verified": true,
+  "verified_claims": ["string"],
+  "unverified_claims": ["string"],
+  "summary": "string"
 }
 ```
 
-### 2.2 `SubtaskSpecSchema`
+### 2.2 `KnowledgeGraphDocumentSchema`
 ```json
 {
-  "subtask_id": "uuid-v4",
+  "doc_id": "uuid-v4",
   "task_id": "uuid-v4",
-  "worker_type": "web_researcher | link_mapper | system_inspector",
+  "source_url": "string",
   "title": "string",
-  "tool_name": "string",
-  "arguments": { "key": "value" },
-  "fallback_targets": ["string (optional alternative URLs or queries)"]
+  "doc_type": "HTML | PDF | PLAYWRIGHT_DOM | INBOX_LOG | CACHED_DOC",
+  "strategy": "official_docs | github_repos | web_archives | search_operators | inbox_watcher",
+  "similarity_score": 0.87,
+  "entities": ["string"]
 }
 ```
 
-### 2.3 `WorkerResultSchema`
+### 2.3 `EpisodicPlaybookSchema`
 ```json
 {
-  "subtask_id": "uuid-v4",
-  "worker_id": "worker-<type>-<short_id>",
-  "status": "COMPLETED | WAITING_APPROVAL | FAILED",
-  "output": { "summary": "string", "sources": ["url"], "artifacts": {} },
-  "fallback_used": false,
-  "fallback_history": ["AdaptiveFallbackEventSchema"],
-  "hitl_request_ids": ["uuid-v4"]
+  "playbook_id": "uuid-v4",
+  "slug": "string",
+  "title": "string",
+  "trigger_pattern": "string",
+  "obstacle_type": "string",
+  "workaround_steps": ["string"],
+  "success_count": 1,
+  "markdown_path": "./data/playbooks/<slug>.md",
+  "json_path": "./data/playbooks/<slug>.json"
 }
 ```
 
-### 2.4 `AdaptiveFallbackEventSchema`
+### 2.4 `RestorePointSchema`
 ```json
 {
-  "timestamp": "ISO-8601 UTC",
-  "worker_id": "string",
-  "primary_target": "string",
-  "obstacle": "HTTP 404 | HTTP 403 | PAYWALL | ROBOTS_TXT_DISALLOW | NETWORK_ERROR | COMMAND_ERROR",
-  "alternative_target": "string",
-  "outcome": "RECOVERED | EXHAUSTED"
-}
-```
-
-### 2.5 `MCPToolCallSchema`
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "tools/call",
-  "params": {
-    "name": "tool_name",
-    "arguments": {}
-  },
-  "metadata": {
-    "action_category": "READ_ONLY | SYSTEM_MUTATION",
-    "task_id": "uuid-v4",
-    "worker_id": "string"
-  }
-}
-```
-
-### 2.6 `HITLApprovalRequestSchema`
-```json
-{
+  "restore_point_id": "uuid-v4",
   "approval_id": "uuid-v4",
   "task_id": "uuid-v4",
-  "subtask_id": "uuid-v4",
-  "worker_id": "string",
-  "tool_name": "stage_package_update | stage_driver_update | stage_file_modification",
-  "action_category": "SYSTEM_MUTATION",
-  "exact_command": "winget upgrade --id Microsoft.PowerToys --exact --silent",
-  "risk_level": "LOW | MEDIUM | HIGH",
-  "risk_summary": "Human-readable explanation of OS/file impact",
-  "status": "PENDING_APPROVAL | APPROVED | REJECTED",
-  "created_at": "ISO-8601 UTC",
-  "resolved_at": "ISO-8601 UTC | null",
-  "execution_output": "string | null"
+  "description": "AgentTasker-PreFlight-<short_id>",
+  "snapshot_command": "Checkpoint-Computer -Description ... -RestorePointType MODIFY_SETTINGS",
+  "rollback_command": "winget uninstall ... | pnputil /delete-driver ...",
+  "status": "CREATED | ROLLED_BACK | FAILED",
+  "created_at": "ISO-8601 UTC"
+}
+```
+
+### 2.5 `ResourceGovernorStatusSchema`
+```json
+{
+  "max_concurrent_workers": 4,
+  "max_ram_usage_percent": 85.0,
+  "current_ram_percent": 22.4,
+  "max_vram_usage_percent": 85.0,
+  "current_vram_percent": 0.0,
+  "per_task_token_budget": 16000,
+  "credential_proxy_blocks": 0
 }
 ```
 
 ---
 
-## 3. Mandatory Safety Rules & Guardrails
+## 3. Mandatory Safety, Governor & Memory Rules
 
-### 3.1 Server Protection & Ethical Crawling (`OutboundRequestManager`)
-1. **Per-Domain Rate Limit:** Strictly **max 1 request per 2.0 seconds per domain** (`PER_DOMAIN_RATE_LIMIT_SECONDS=2.0`), enforced globally across all parallel workers using per-domain `asyncio.Lock` and monotonic clocks. Parallel workers targeting *distinct* domains execute concurrently.
-2. **Strict `robots.txt` Compliance:** Every HTTP request verifies `robots.txt` via `urllib.robotparser.RobotFileParser` before fetching. Disallowed paths raise `RobotsTxtDisallowedError` and trigger adaptive fallback instead of bypassing.
-3. **Custom User-Agent Header:** Every outbound request transmits an identifiable `User-Agent` header (`AgentTasker-LocalAssistant/1.0 (Windows NT 10.0; Win64; x64; Ethical-Local-Agent)`).
-4. **Exponential Backoff:** HTTP `429 Too Many Requests` and `503 Service Unavailable` responses respect `Retry-After` or back off exponentially (`base * 2^attempt`).
+### 3.1 Preserved Pass 1 Safety Rules
+- **Per-Domain Rate Limit:** Strictly **max 1 request per 2.0 seconds per domain** across all workers including `PlaywrightBrowserWorker`.
+- **Strict `robots.txt` Compliance & Custom `User-Agent`** on every HTTP and headless browser request.
+- **Hardcoded Ethical Boundaries (`EthicalGuardrailEngine`):** Prohibits unauthorized access, auth bypass, credential stuffing, CAPTCHA bypass, and aggressive scraping.
+- **HITL Gates (`HITLGatekeeper`):** All `SYSTEM_MUTATION` tools unconditionally pause in SQLite until explicit click approval.
 
-### 3.2 Hardcoded Legal & Ethical Boundaries (`EthicalGuardrailEngine`)
-Every goal and tool invocation is scanned and **hard-blocked** (`EthicalBoundaryViolation`) if it involves:
-- Unauthorized system access, exploit tooling, privilege escalation, or credential harvesting (`SAM` hive dumping, `/etc/shadow`, `sqlmap`, `hydra`, `hashcat`, `metasploit`).
-- Authentication bypass, brute-force logins, credential stuffing, password spraying, or session/token hijacking.
-- CAPTCHA or anti-bot challenge circumvention.
-- Aggressive scraping, DoS flooding, or disabling `robots.txt` / rate-limit protections.
+### 3.2 Swarm Resource & Secret Governor Rules
+1. **Hardware Caps:** `SwarmResourceGovernor` blocks spawning new parallel workers if system RAM exceeds `MAX_RAM_USAGE_PERCENT` or GPU VRAM exceeds `MAX_VRAM_USAGE_PERCENT`.
+2. **Token Budgets:** Each task tracks estimated/actual LLM & tool tokens against `PER_TASK_TOKEN_BUDGET`; exceeding the budget raises `ResourceLimitExceededError` (`RESOURCE_GOVERNOR_THROTTLE`).
+3. **Secret & Cookie Proxy Isolation (`SecretCredentialProxy`):**
+   - Workers may **never** read `.env`, `.env.local`, `.git/config`, SSH keys, or local browser cookie/profile paths (`Cookies`, `Login Data`, `Local State`, `AppData/Local/Google/Chrome`, `AppData/Local/Microsoft/Edge`).
+   - Any secret tokens (`sk-...`, `AIza...`, `ghp_...`, `xoxb-...`) are scrubbed before logging or persisting to Knowledge Graph / Markdown Vaults.
 
-### 3.3 Human-in-the-Loop (HITL) Execution Gates (`HITLGatekeeper`)
-Every MCP tool is statically classified as:
-- **`READ_ONLY`**: Autonomous execution permitted without interruption (web research, link mapping, OS health read, `winget` update check, `pnputil` enumeration).
-- **`SYSTEM_MUTATION`**: **Execution is unconditionally intercepted and paused.** The gatekeeper persists a `PENDING_APPROVAL` entry containing the exact CLI command and risk summary, logs `HITL_GATE_TRIGGERED`, and blocks execution until the user explicitly clicks **Approve & Execute** in the Web UI or approves via CLI. Rejection permanently cancels execution.
+### 3.3 Pre-Flight Restore Point & Verifier Rules
+1. **Integrity Audit:** Proposed software/driver mutations carry SHA-256 and publisher signature verification metadata audited by `VerifierCriticAgent`.
+2. **Mandatory Pre-Flight Snapshot:** Approving any `SYSTEM_MUTATION` first invokes `RestorePointManager.create_preflight_restore_point(...)` before executing the command, storing an actionable one-click rollback command.
+
+### 3.4 Background Watchers & Vault Sync
+- **Scheduled Daemon:** Recurring tasks (`scheduled_jobs`) execute under the exact same ethical, rate-limit, resource-governor, and HITL constraints as interactive tasks.
+- **Watched `inbox/` Folder:** Automatically summarizes, hashes (SHA-256), categorizes, renames, moves processed PDFs/logs to `inbox/processed/`, indexes them into `LocalVectorKnowledgeGraph`, and exports Obsidian-compatible `[[wiki-style]]` notes to `vault/`.

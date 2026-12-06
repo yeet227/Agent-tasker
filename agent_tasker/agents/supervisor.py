@@ -1,8 +1,9 @@
-"""LangGraph Supervisor-Worker orchestration engine with lateral task spreading and adaptive fallback."""
+"""LangGraph Supervisor-Worker Swarm engine with 4-strategy discovery, Verifier, Governor, Knowledge Graph, and Vault export."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from typing import Any, TypedDict
 from uuid import uuid4
@@ -10,11 +11,22 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 
 from agent_tasker.agents.llm_client import LLMClient
+from agent_tasker.agents.verifier import VerifierCriticAgent
 from agent_tasker.config import Settings
 from agent_tasker.database import SQLiteStateStore
 from agent_tasker.guardrails.ethics import EthicalBoundaryViolation, EthicalGuardrailEngine
+from agent_tasker.guardrails.governor import (
+    CredentialAccessViolation,
+    ResourceLimitExceededError,
+    SecretCredentialProxy,
+    SwarmResourceGovernor,
+)
 from agent_tasker.guardrails.hitl import HITLGatekeeper
 from agent_tasker.guardrails.rate_limiter import OutboundRequestManager
+from agent_tasker.guardrails.restore_point import RestorePointManager
+from agent_tasker.memory.knowledge_graph import LocalVectorKnowledgeGraph
+from agent_tasker.memory.playbooks import PlaybookMemoryStore
+from agent_tasker.memory.vault_exporter import MarkdownVaultExporter
 from agent_tasker.schemas import (
     SubtaskSpecSchema,
     SubtaskStatus,
@@ -42,8 +54,9 @@ class SupervisorState(TypedDict, total=False):
 
 class SupervisorOrchestrator:
     """
-    LangGraph-backed Supervisor Agent coordinating parallel Worker Agents via MCP tools,
-    enforcing concurrency caps, adaptive fallback reasoning, and HITL safety gates.
+    LangGraph-backed Supervisor Agent coordinating multi-strategy Parallel Discovery Swarms,
+    Playwright dynamic rendering, Verifier/Critic audits, Persistent Vector Knowledge Graph,
+    Episodic Playbooks, Markdown Vault export, and Resource/Secret Governance.
     """
 
     def __init__(
@@ -52,10 +65,24 @@ class SupervisorOrchestrator:
         settings: Settings | None = None,
         store: SQLiteStateStore | None = None,
         request_manager: OutboundRequestManager | None = None,
+        governor: SwarmResourceGovernor | None = None,
     ) -> None:
         self.settings = settings or Settings()
+        self.settings.ensure_runtime_dirs()
         self.store = store or SQLiteStateStore(self.settings.ensure_db_dir())
         self.ethics = EthicalGuardrailEngine(store=self.store)
+        self.credential_proxy = SecretCredentialProxy(store=self.store)
+        self.governor = governor or SwarmResourceGovernor(
+            settings=self.settings, store=self.store
+        )
+        self.verifier = VerifierCriticAgent(store=self.store)
+        self.knowledge_graph = LocalVectorKnowledgeGraph(
+            store=self.store, index_dir=self.settings.vector_index_dir
+        )
+        self.playbooks = PlaybookMemoryStore(
+            store=self.store, playbooks_dir=self.settings.playbooks_dir
+        )
+        self.vault_exporter = MarkdownVaultExporter(vault_dir=self.settings.vault_export_dir)
         self.request_manager = request_manager or OutboundRequestManager(
             rate_limit_seconds=self.settings.per_domain_rate_limit_seconds,
             user_agent=self.settings.user_agent,
@@ -65,8 +92,17 @@ class SupervisorOrchestrator:
             timeout_seconds=self.settings.http_timeout_seconds,
             store=self.store,
         )
+        self.restore_manager = RestorePointManager(
+            store=self.store,
+            os_profile=self.settings.target_os_profile,
+            execution_mode=self.settings.hitl_execution_mode,
+        )
         self.hitl = HITLGatekeeper(
-            store=self.store, execution_mode=self.settings.hitl_execution_mode
+            store=self.store,
+            execution_mode=self.settings.hitl_execution_mode,
+            require_preflight_restore_point=self.settings.require_preflight_restore_point,
+            os_profile=self.settings.target_os_profile,
+            restore_manager=self.restore_manager,
         )
         self.registry: MCPToolRegistry = build_default_registry(
             settings=self.settings,
@@ -74,6 +110,8 @@ class SupervisorOrchestrator:
             request_manager=self.request_manager,
             ethics=self.ethics,
             hitl=self.hitl,
+            credential_proxy=self.credential_proxy,
+            verifier=self.verifier,
         )
         self.llm = LLMClient(self.settings)
         self._graph = self._build_graph()
@@ -101,61 +139,99 @@ class SupervisorOrchestrator:
         goal = state["goal"]
         try:
             self.ethics.validate_text(goal, task_id=task_id, worker_id="supervisor")
+            self.credential_proxy.validate_arguments(
+                "supervisor_goal", {"goal": goal}, task_id=task_id, worker_id="supervisor"
+            )
+            self.governor.check_resources(
+                task_id=task_id, requested_tokens=300, worker_id="supervisor"
+            )
+            self.governor.record_tokens(task_id, 300)
             self.store.update_task(task_id, status=TaskStatus.RUNNING.value)
             self.store.add_log(
                 level="INFO",
                 event_type="SUPERVISOR_ETHICS_PASS",
-                message="Goal cleared hardcoded ethical & legal guardrails.",
+                message="Goal cleared ethical, credential proxy, and resource governor gates.",
                 task_id=task_id,
                 worker_id="supervisor",
             )
             return {"blocked": False}
-        except EthicalBoundaryViolation as exc:
+        except (
+            EthicalBoundaryViolation,
+            CredentialAccessViolation,
+            ResourceLimitExceededError,
+        ) as exc:
             summary = {
-                "headline": f"Blocked by Ethical Guardrail [{exc.category}]",
-                "reason": exc.reason,
-                "report_markdown": f"## Task Blocked\n\n**Category:** `{exc.category}`\n\n{exc.reason}",
+                "headline": f"Blocked [{type(exc).__name__}]",
+                "reason": str(exc),
+                "report_markdown": f"## Task Blocked\n\n{exc}",
             }
             self.store.update_task(task_id, status=TaskStatus.BLOCKED.value, summary=summary)
             return {"blocked": True, "block_reason": str(exc), "final_summary": summary}
 
-    def _heuristic_decompose(self, task_id: str, goal: str) -> list[SubtaskSpecSchema]:
+    def _heuristic_decompose(
+        self, task_id: str, goal: str, matched_playbooks: list[dict[str, Any]]
+    ) -> list[SubtaskSpecSchema]:
         lowered = goal.lower()
         urls = _URL_RE.findall(goal)
         specs: list[SubtaskSpecSchema] = []
 
+        playbook_fallbacks: list[str] = []
+        for pb in matched_playbooks:
+            for step in pb.get("workaround_steps", []):
+                found = _URL_RE.findall(step)
+                playbook_fallbacks.extend(found)
+
         wants_system = any(
             kw in lowered
             for kw in (
-                "system",
-                "driver",
-                "winget",
-                "package",
-                "os",
-                "windows",
-                "health",
-                "update",
-                "upgrade",
-                "audit",
-                "fwupdmgr",
-                "apt",
+                "system", "driver", "winget", "package", "os", "windows",
+                "health", "update", "upgrade", "audit", "fwupdmgr", "apt",
             )
         )
         wants_map = any(
             kw in lowered for kw in ("map", "crawl", "graph", "link", "topology", "relationship")
         )
+        wants_dynamic = any(
+            kw in lowered for kw in ("playwright", "javascript", "dynamic", "render", "spa", "browser")
+        )
         wants_research = any(
             kw in lowered
-            for kw in ("research", "search", "find", "report", "read", "pdf", "doc", "summary", "explain")
+            for kw in (
+                "research", "search", "find", "report", "read", "pdf", "doc",
+                "summary", "explain", "swarm", "discover", "compare",
+            )
         )
         wants_mutation = any(
             kw in lowered
             for kw in ("update", "upgrade", "install", "apply", "patch", "fix", "stage", "write")
         )
 
-        # 1. Explicit URLs spread laterally across WebResearcher & LinkMapper
+        # 1. Explicit URLs spread laterally (Playwright if dynamic/JS, WebResearcher + LinkMapper)
         for idx, url in enumerate(urls):
-            if wants_map or len(urls) == 1 and "link" in lowered:
+            if wants_dynamic:
+                specs.append(
+                    SubtaskSpecSchema(
+                        task_id=task_id,
+                        worker_type="playwright_browser",
+                        title=f"Playwright render: {url}",
+                        tool_name="render_dynamic_page",
+                        arguments={"url": url, "extract_links": True},
+                        strategy="playwright_dynamic",
+                    )
+                )
+            else:
+                specs.append(
+                    SubtaskSpecSchema(
+                        task_id=task_id,
+                        worker_type="web_researcher",
+                        title=f"Extract & analyze: {url}",
+                        tool_name="search_and_extract_web",
+                        arguments={"query": goal, "url": url, "strategy": "official_docs"},
+                        fallback_targets=playbook_fallbacks,
+                        strategy="official_docs",
+                    )
+                )
+            if wants_map or (len(urls) == 1 and "link" in lowered):
                 specs.append(
                     SubtaskSpecSchema(
                         task_id=task_id,
@@ -165,28 +241,27 @@ class SupervisorOrchestrator:
                         arguments={"url": url, "max_pages": 3},
                     )
                 )
-            if wants_research or not wants_map or idx == 0:
+
+        # 2. Multi-Strategy 4-Worker Parallel Discovery Swarm for complex research queries
+        if not urls and wants_research:
+            strategies = [
+                ("official_docs", "Worker A — Official Docs & APIs"),
+                ("github_repos", "Worker B — GitHub & Open Repositories"),
+                ("web_archives", "Worker C — Wayback Machine Archives"),
+                ("search_operators", "Worker D — Targeted Search Operators"),
+            ]
+            for strat_key, strat_label in strategies:
                 specs.append(
                     SubtaskSpecSchema(
                         task_id=task_id,
                         worker_type="web_researcher",
-                        title=f"Extract & analyze: {url}",
+                        title=f"{strat_label}: {goal[:44]}",
                         tool_name="search_and_extract_web",
-                        arguments={"query": goal, "url": url},
+                        arguments={"query": goal, "strategy": strat_key},
+                        fallback_targets=playbook_fallbacks,
+                        strategy=strat_key,
                     )
                 )
-
-        # 2. Topic research if no URL was provided
-        if not urls and wants_research:
-            specs.append(
-                SubtaskSpecSchema(
-                    task_id=task_id,
-                    worker_type="web_researcher",
-                    title=f"Web research: {goal[:60]}",
-                    tool_name="search_and_extract_web",
-                    arguments={"query": goal},
-                )
-            )
 
         # 3. Domain link mapping if requested without explicit URL
         if not urls and wants_map:
@@ -207,46 +282,45 @@ class SupervisorOrchestrator:
 
         # 4. System & Driver Inspection lateral subtasks
         if wants_system:
-            specs.append(
-                SubtaskSpecSchema(
-                    task_id=task_id,
-                    worker_type="system_inspector",
-                    title="Inspect Windows 11 OS health & telemetry",
-                    tool_name="inspect_os_health",
-                    arguments={},
-                )
-            )
-            specs.append(
-                SubtaskSpecSchema(
-                    task_id=task_id,
-                    worker_type="system_inspector",
-                    title="Audit installed packages (winget/native)",
-                    tool_name="inspect_installed_packages",
-                    arguments={},
-                )
-            )
-            specs.append(
-                SubtaskSpecSchema(
-                    task_id=task_id,
-                    worker_type="system_inspector",
-                    title="Audit signed PnP device drivers (pnputil)",
-                    tool_name="inspect_device_drivers",
-                    arguments={},
-                )
+            specs.extend(
+                [
+                    SubtaskSpecSchema(
+                        task_id=task_id,
+                        worker_type="system_inspector",
+                        title="Inspect Windows 11 OS health & telemetry",
+                        tool_name="inspect_os_health",
+                        arguments={},
+                    ),
+                    SubtaskSpecSchema(
+                        task_id=task_id,
+                        worker_type="system_inspector",
+                        title="Audit installed packages (winget/native)",
+                        tool_name="inspect_installed_packages",
+                        arguments={},
+                    ),
+                    SubtaskSpecSchema(
+                        task_id=task_id,
+                        worker_type="system_inspector",
+                        title="Audit signed PnP device drivers (pnputil)",
+                        tool_name="inspect_device_drivers",
+                        arguments={},
+                    ),
+                ]
             )
 
-        # 5. If mutations were requested (e.g., update packages/drivers), stage them through HITL
+        # 5. Stage HITL-gated mutations if requested
         if wants_mutation and wants_system:
             if "driver" in lowered:
                 specs.append(
                     SubtaskSpecSchema(
                         task_id=task_id,
                         worker_type="system_inspector",
-                        title="Stage Intel Wi-Fi 6E driver update (HITL gated)",
+                        title="Stage Intel Wi-Fi 6E driver update (HITL + Checksum gated)",
                         tool_name="stage_driver_update",
                         arguments={
                             "device_name": "Intel(R) Wi-Fi 6E AX211 160MHz",
                             "inf_path": r"C:\Drivers\IntelWiFi\Netwtw6e.inf",
+                            "publisher": "CN=Intel Corporation",
                         },
                     )
                 )
@@ -255,24 +329,25 @@ class SupervisorOrchestrator:
                     SubtaskSpecSchema(
                         task_id=task_id,
                         worker_type="system_inspector",
-                        title="Stage Microsoft.PowerToys winget upgrade (HITL gated)",
+                        title="Stage Microsoft.PowerToys winget upgrade (HITL + Checksum gated)",
                         tool_name="stage_package_update",
                         arguments={
                             "package_id": "Microsoft.PowerToys",
                             "version": "0.86.0",
+                            "publisher": "CN=Microsoft Corporation",
                         },
                     )
                 )
 
-        # 6. Fallback general decomposition so even arbitrary plain-English prompts spawn lateral workers
         if not specs:
             specs = [
                 SubtaskSpecSchema(
                     task_id=task_id,
                     worker_type="web_researcher",
-                    title=f"Research topic: {goal[:60]}",
+                    title=f"Worker A — Official Docs: {goal[:44]}",
                     tool_name="search_and_extract_web",
-                    arguments={"query": goal},
+                    arguments={"query": goal, "strategy": "official_docs"},
+                    strategy="official_docs",
                 ),
                 SubtaskSpecSchema(
                     task_id=task_id,
@@ -288,14 +363,25 @@ class SupervisorOrchestrator:
     async def _decompose_goal_node(self, state: SupervisorState) -> SupervisorState:
         task_id = state["task_id"]
         goal = state["goal"]
+        matched_playbooks = self.playbooks.find_matching_playbooks(goal)
+        if matched_playbooks:
+            self.store.add_log(
+                level="INFO",
+                event_type="PLAYBOOK_RECALLED",
+                message=f"Recalled {len(matched_playbooks)} episodic playbook(s) matching goal.",
+                task_id=task_id,
+                worker_id="supervisor",
+                metadata={"slugs": [p["slug"] for p in matched_playbooks]},
+            )
 
         llm_plan = await self.llm.complete_json(
             system_prompt=(
                 "You are the SupervisorAgent of Agent-Tasker. Decompose the user goal into independent "
-                "parallel subtasks JSON: {\"subtasks\": [{\"worker_type\": \"web_researcher|link_mapper|system_inspector\", "
-                "\"title\": \"...\", \"tool_name\": \"search_and_extract_web|map_domain_links|inspect_os_health|"
-                "inspect_installed_packages|inspect_device_drivers|stage_package_update|stage_driver_update\", "
-                "\"arguments\": {}}]}. Only choose registered tool names."
+                "parallel subtasks JSON: {\"subtasks\": [{\"worker_type\": \"web_researcher|playwright_browser|"
+                "link_mapper|system_inspector\", \"title\": \"...\", \"tool_name\": \"search_and_extract_web|"
+                "render_dynamic_page|map_domain_links|inspect_os_health|inspect_installed_packages|"
+                "inspect_device_drivers|stage_package_update|stage_driver_update\", \"strategy\": \"official_docs|"
+                "github_repos|web_archives|search_operators\", \"arguments\": {}}]}. Only choose registered tool names."
             ),
             user_prompt=goal,
         )
@@ -306,7 +392,12 @@ class SupervisorOrchestrator:
             for raw in llm_plan["subtasks"][:8]:
                 t_name = raw.get("tool_name")
                 w_type = raw.get("worker_type")
-                if t_name in valid_tools and w_type in {"web_researcher", "link_mapper", "system_inspector"}:
+                if t_name in valid_tools and w_type in {
+                    "web_researcher",
+                    "playwright_browser",
+                    "link_mapper",
+                    "system_inspector",
+                }:
                     specs.append(
                         SubtaskSpecSchema(
                             task_id=task_id,
@@ -314,11 +405,12 @@ class SupervisorOrchestrator:
                             title=str(raw.get("title") or t_name),
                             tool_name=t_name,
                             arguments=dict(raw.get("arguments") or {}),
+                            strategy=raw.get("strategy"),
                         )
                     )
 
         if not specs:
-            specs = self._heuristic_decompose(task_id, goal)
+            specs = self._heuristic_decompose(task_id, goal, matched_playbooks)
 
         for idx, spec in enumerate(specs, start=1):
             worker_id = f"worker-{spec.worker_type}-{idx}-{spec.subtask_id[:6]}"
@@ -336,7 +428,10 @@ class SupervisorOrchestrator:
         self.store.add_log(
             level="INFO",
             event_type="SUPERVISOR_PLAN_CREATED",
-            message=f"Supervisor decomposed goal into {len(specs)} parallel subtask(s) (cap={self.settings.max_concurrent_workers})",
+            message=(
+                f"Supervisor spawned {len(specs)} subtask(s) "
+                f"(cap={self.settings.max_concurrent_workers}, matched_playbooks={len(matched_playbooks)})"
+            ),
             task_id=task_id,
             worker_id="supervisor",
             metadata={"subtask_count": len(specs)},
@@ -347,7 +442,6 @@ class SupervisorOrchestrator:
         task_id = state["task_id"]
         subtasks_raw = state.get("subtasks", [])
         semaphore = asyncio.Semaphore(self.settings.max_concurrent_workers)
-
         existing_rows = {row["id"]: row for row in self.store.list_subtasks(task_id)}
 
         async def run_one(spec_dict: dict[str, Any]) -> dict[str, Any]:
@@ -357,6 +451,29 @@ class SupervisorOrchestrator:
                 or f"worker-{spec.worker_type}-{spec.subtask_id[:6]}"
             )
             async with semaphore:
+                try:
+                    self.governor.check_resources(
+                        task_id=task_id, requested_tokens=600, worker_id=worker_id
+                    )
+                    self.governor.record_tokens(task_id, 600)
+                except ResourceLimitExceededError as exc:
+                    err_res = WorkerResultSchema(
+                        subtask_id=spec.subtask_id,
+                        worker_id=worker_id,
+                        worker_type=spec.worker_type,
+                        title=spec.title,
+                        status=SubtaskStatus.FAILED,
+                        strategy=spec.strategy,
+                        output={"error": str(exc), "summary": f"Throttled by ResourceGovernor: {exc}"},
+                    )
+                    self.store.update_subtask(
+                        spec.subtask_id,
+                        status=SubtaskStatus.FAILED.value,
+                        result=err_res.model_dump(),
+                        completed=True,
+                    )
+                    return err_res.model_dump()
+
                 self.store.update_subtask(spec.subtask_id, status=SubtaskStatus.RUNNING.value)
                 self.store.add_log(
                     level="INFO",
@@ -365,6 +482,7 @@ class SupervisorOrchestrator:
                     task_id=task_id,
                     subtask_id=spec.subtask_id,
                     worker_id=worker_id,
+                    metadata={"strategy": spec.strategy},
                 )
                 ctx = ToolExecutionContext(
                     task_id=task_id, subtask_id=spec.subtask_id, worker_id=worker_id
@@ -383,6 +501,7 @@ class SupervisorOrchestrator:
                             worker_type=spec.worker_type,
                             title=spec.title,
                             status=SubtaskStatus.WAITING_APPROVAL,
+                            strategy=spec.strategy,
                             output={
                                 "summary": f"Paused at HITL gate: `{approval['exact_command']}`",
                                 "approval": approval,
@@ -405,6 +524,7 @@ class SupervisorOrchestrator:
                         worker_type=spec.worker_type,
                         title=spec.title,
                         status=SubtaskStatus.COMPLETED,
+                        strategy=spec.strategy or tool_result.get("strategy"),
                         output=tool_result,
                         fallback_used=bool(tool_result.get("fallback_used", False)),
                         fallback_history=fallback_hist,
@@ -423,7 +543,7 @@ class SupervisorOrchestrator:
                         task_id=task_id,
                         subtask_id=spec.subtask_id,
                         worker_id=worker_id,
-                        metadata={"fallback_used": res.fallback_used},
+                        metadata={"fallback_used": res.fallback_used, "strategy": res.strategy},
                     )
                     return res.model_dump()
 
@@ -434,6 +554,7 @@ class SupervisorOrchestrator:
                         worker_type=spec.worker_type,
                         title=spec.title,
                         status=SubtaskStatus.FAILED,
+                        strategy=spec.strategy,
                         output={"error": str(exc), "summary": f"Failed: {exc}"},
                     )
                     self.store.update_subtask(
@@ -455,8 +576,37 @@ class SupervisorOrchestrator:
         results = await asyncio.gather(*(run_one(s) for s in subtasks_raw))
         return {"worker_results": list(results)}
 
+    @staticmethod
+    def _deduplicate_sections(results: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+        """Merge and deduplicate swarm findings across strategies by URL & content fingerprint."""
+        seen_keys: set[str] = set()
+        merged_sections: list[dict[str, Any]] = []
+        merged_sources: list[str] = []
+
+        for r in results:
+            out = r.get("output", {})
+            strategy = r.get("strategy") or out.get("strategy") or r.get("worker_type")
+            for sec in out.get("sections", []):
+                url = str(sec.get("url", ""))
+                excerpt = str(sec.get("excerpt", ""))
+                fp = hashlib.sha256(f"{url}|{excerpt[:160]}".encode("utf-8")).hexdigest()[:16]
+                if fp in seen_keys:
+                    continue
+                seen_keys.add(fp)
+                enriched = dict(sec)
+                enriched["strategy"] = strategy
+                enriched["confidence"] = 0.72 if sec.get("doc_type") == "CACHED_DOC" else 0.95
+                merged_sections.append(enriched)
+            for src in out.get("sources", []):
+                if src not in merged_sources:
+                    merged_sources.append(src)
+
+        merged_sections.sort(key=lambda s: float(s.get("confidence", 0.5)), reverse=True)
+        return merged_sections, merged_sources
+
     async def _aggregate_results_node(self, state: SupervisorState) -> SupervisorState:
         task_id = state["task_id"]
+        goal = state["goal"]
         results = state.get("worker_results", [])
 
         has_waiting = any(r.get("status") == SubtaskStatus.WAITING_APPROVAL.value for r in results)
@@ -469,38 +619,117 @@ class SupervisorOrchestrator:
             else (TaskStatus.FAILED.value if all_failed else TaskStatus.COMPLETED.value)
         )
 
-        report_sections = [f"## Task Synthesis: {state['goal']}"]
-        all_sources: list[str] = []
+        merged_sections, all_sources = self._deduplicate_sections(results)
+        strategies_used = sorted(
+            {
+                str(r.get("strategy"))
+                for r in results
+                if r.get("strategy")
+            }
+        )
+
+        report_sections = [f"## Task Synthesis: {goal}"]
+        if strategies_used:
+            report_sections.append(
+                f"**Swarm Discovery Strategies:** {', '.join(f'`{s}`' for s in strategies_used)} "
+                f"({len(merged_sections)} deduplicated source section(s))"
+            )
+
         hitl_ids: list[str] = []
         fallback_count = 0
+        saved_playbooks: list[dict[str, Any]] = []
 
         for r in results:
             out = r.get("output", {})
             if r.get("fallback_used"):
                 fallback_count += 1
-            for src in out.get("sources", []):
-                if src not in all_sources:
-                    all_sources.append(src)
+                for ev in r.get("fallback_history", []):
+                    if ev.get("outcome") == "RECOVERED":
+                        pb = self.playbooks.save_playbook(
+                            title=f"Recover from {ev['obstacle']} ({r['worker_type']})",
+                            trigger_pattern=ev["primary_target"],
+                            obstacle_type=ev["obstacle"],
+                            workaround_steps=[
+                                f"Detect obstacle `{ev['obstacle']}` on `{ev['primary_target']}`",
+                                f"Pivot via `{ev['alternative_target']}` using rate-limited OutboundRequestManager",
+                            ],
+                            task_id=task_id,
+                        )
+                        saved_playbooks.append(pb)
+
+            if out.get("graph", {}).get("edges"):
+                self.knowledge_graph.add_link_relationships(
+                    edges=out["graph"]["edges"], task_id=task_id
+                )
+
             hitl_ids.extend(r.get("hitl_request_ids", []))
             report_sections.append(f"### [{r['worker_type']}] {r['title']} ({r['status']})")
             report_sections.append(out.get("summary") or "Completed.")
 
-        summary = {
+        # Persist extracted documents into Local Vector Knowledge Graph
+        kg_indexed = 0
+        for sec in merged_sections:
+            self.knowledge_graph.add_document(
+                title=str(sec.get("title", "Untitled")),
+                content=str(sec.get("excerpt", "")),
+                source_url=str(sec.get("url", "")),
+                doc_type=str(sec.get("doc_type", "HTML")),
+                strategy=str(sec.get("strategy", "general")),
+                task_id=task_id,
+            )
+            kg_indexed += 1
+
+        # Run Verifier / Critic audit on research claims when sources exist
+        verification_report: dict[str, Any] | None = None
+        if merged_sections:
+            claims_blob = "\n".join(str(sec.get("excerpt", "")) for sec in merged_sections)
+            ver = self.verifier.verify_research_claims(
+                target_id=task_id,
+                claims_text=claims_blob,
+                sources_data=merged_sections,
+                task_id=task_id,
+            )
+            verification_report = ver.model_dump()
+            report_sections.append(f"### [verifier_agent] Pre-Delivery Audit ({ver.status})\n{ver.summary}")
+
+        report_markdown = "\n\n".join(report_sections)
+        summary: dict[str, Any] = {
             "worker_count": len(results),
+            "strategies_used": strategies_used,
+            "deduplicated_sections": len(merged_sections),
+            "kg_indexed_count": kg_indexed,
             "fallback_recoveries": fallback_count,
+            "playbooks_saved": len(saved_playbooks),
             "pending_hitl_approvals": len(hitl_ids),
             "hitl_request_ids": hitl_ids,
             "sources": all_sources,
-            "report_markdown": "\n\n".join(report_sections),
+            "verification": verification_report,
+            "tokens_used": self.governor.get_task_tokens(task_id),
+            "report_markdown": report_markdown,
         }
         self.store.update_task(task_id, status=final_status, summary=summary)
+
+        # Auto-export Obsidian / VS Code Markdown Vault note with [[wiki-style]] backlinks
+        task_record = self.store.get_task(task_id)
+        if task_record:
+            vault_export = self.vault_exporter.export_task_to_vault(
+                task_record,
+                verification_report=verification_report,
+                playbooks=saved_playbooks,
+            )
+            summary["vault_export"] = vault_export
+            self.store.update_task(task_id, status=final_status, summary=summary)
+
         self.store.add_log(
             level="INFO",
             event_type="SUPERVISOR_AGGREGATED",
-            message=f"Supervisor aggregated {len(results)} worker result(s); task status={final_status}",
+            message=(
+                f"Supervisor aggregated {len(results)} worker(s); KG indexed={kg_indexed}; "
+                f"status={final_status}"
+            ),
             task_id=task_id,
             worker_id="supervisor",
-            metadata={"status": final_status, "hitl_pending": len(hitl_ids)},
+            metadata={"status": final_status, "hitl_pending": len(hitl_ids), "kg_indexed": kg_indexed},
         )
         return {"final_summary": summary}
 
@@ -520,9 +749,15 @@ class SupervisorOrchestrator:
         )
 
         if preplanned_subtasks is not None:
-            # Validate ethics first, then execute supplied subtasks directly via worker dispatch
             try:
                 self.ethics.validate_text(goal, task_id=task_id, worker_id="supervisor")
+                self.credential_proxy.validate_arguments(
+                    "supervisor_goal", {"goal": goal}, task_id=task_id, worker_id="supervisor"
+                )
+                self.governor.check_resources(
+                    task_id=task_id, requested_tokens=300, worker_id="supervisor"
+                )
+                self.governor.record_tokens(task_id, 300)
                 self.store.update_task(task_id, status=TaskStatus.RUNNING.value)
                 for idx, spec in enumerate(preplanned_subtasks, start=1):
                     spec.task_id = task_id
@@ -551,11 +786,15 @@ class SupervisorOrchestrator:
                         "worker_results": dispatched["worker_results"],
                     }
                 )
-            except EthicalBoundaryViolation as exc:
+            except (
+                EthicalBoundaryViolation,
+                CredentialAccessViolation,
+                ResourceLimitExceededError,
+            ) as exc:
                 self.store.update_task(
                     task_id,
                     status=TaskStatus.BLOCKED.value,
-                    summary={"headline": exc.category, "reason": exc.reason},
+                    summary={"headline": type(exc).__name__, "reason": str(exc)},
                 )
             return self.store.get_task(task_id)  # type: ignore[return-value]
 

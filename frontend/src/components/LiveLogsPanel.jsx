@@ -5,8 +5,18 @@ const EVENT_COLORS = {
   HITL_GATE_TRIGGERED: "text-amber-300 bg-amber-500/10 border-amber-500/30",
   HITL_APPROVED: "text-emerald-300 bg-emerald-500/10 border-emerald-500/30",
   HITL_REJECTED: "text-rose-300 bg-rose-500/10 border-rose-500/30",
+  PREFLIGHT_RESTORE_POINT_CREATED: "text-emerald-300 bg-emerald-500/10 border-emerald-500/30",
+  RESTORE_POINT_ROLLED_BACK: "text-amber-300 bg-amber-500/10 border-amber-500/30",
+  VERIFIER_AUDIT_PASSED: "text-emerald-300 bg-emerald-500/10 border-emerald-500/30",
+  VERIFIER_AUDIT_COMPLETED: "text-sky-300 bg-sky-500/10 border-sky-500/30",
+  VERIFIER_AUDIT_FAILED: "text-rose-300 bg-rose-500/15 border-rose-500/40",
   ETHICAL_GUARDRAIL_BLOCK: "text-rose-300 bg-rose-500/15 border-rose-500/40",
+  CREDENTIAL_PROXY_BLOCK: "text-rose-300 bg-rose-500/15 border-rose-500/40",
+  RESOURCE_GOVERNOR_THROTTLE: "text-amber-300 bg-amber-500/15 border-amber-500/40",
   FALLBACK_TRIGGERED: "text-cyan-300 bg-cyan-500/10 border-cyan-500/30",
+  PLAYWRIGHT_RENDER: "text-sky-300 bg-sky-500/10 border-sky-500/30",
+  PLAYBOOK_SAVED: "text-emerald-300 bg-emerald-500/10 border-emerald-500/30",
+  INBOX_FILE_ORGANIZED: "text-amber-300 bg-amber-500/10 border-amber-500/30",
   RATE_LIMIT_WAIT: "text-sky-300 bg-sky-500/10 border-sky-500/30",
   HTTP_BACKOFF_RETRY: "text-amber-300 bg-amber-500/10 border-amber-500/30",
   ROBOTS_TXT_BLOCK: "text-rose-300 bg-rose-500/10 border-rose-500/30",
@@ -35,10 +45,16 @@ export default function LiveLogsPanel({ logs }) {
           <option value="ALL">All Events</option>
           <option value="RATE_LIMIT_WAIT">RATE_LIMIT_WAIT</option>
           <option value="FALLBACK_TRIGGERED">FALLBACK_TRIGGERED</option>
+          <option value="PLAYWRIGHT_RENDER">PLAYWRIGHT_RENDER</option>
+          <option value="VERIFIER_AUDIT_COMPLETED">VERIFIER_AUDIT_COMPLETED</option>
           <option value="HITL_GATE_TRIGGERED">HITL_GATE_TRIGGERED</option>
+          <option value="PREFLIGHT_RESTORE_POINT_CREATED">PREFLIGHT_RESTORE_POINT_CREATED</option>
+          <option value="RESTORE_POINT_ROLLED_BACK">RESTORE_POINT_ROLLED_BACK</option>
+          <option value="RESOURCE_GOVERNOR_THROTTLE">RESOURCE_GOVERNOR_THROTTLE</option>
+          <option value="CREDENTIAL_PROXY_BLOCK">CREDENTIAL_PROXY_BLOCK</option>
           <option value="ETHICAL_GUARDRAIL_BLOCK">ETHICAL_GUARDRAIL_BLOCK</option>
-          <option value="WORKER_STARTED">WORKER_STARTED</option>
-          <option value="WORKER_COMPLETED">WORKER_COMPLETED</option>
+          <option value="INBOX_FILE_ORGANIZED">INBOX_FILE_ORGANIZED</option>
+          <option value="PLAYBOOK_SAVED">PLAYBOOK_SAVED</option>
         </select>
       </div>
 

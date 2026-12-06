@@ -28,6 +28,8 @@ ENV/
 .env
 .env.local
 data/
+vault/
+inbox/
 *.db
 *.db-journal
 *.sqlite

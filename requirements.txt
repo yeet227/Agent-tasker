@@ -11,5 +11,6 @@ psutil>=6.1.0
 python-dotenv>=1.0.1
 rich>=13.9.4
 typer>=0.13.0
+playwright>=1.48.0
 pytest>=8.3.3
 pytest-asyncio>=0.24.0

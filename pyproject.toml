@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-tasker"
-version = "1.0.0"
-description = "Local-first, Windows 11 multi-agent personal assistant with Supervisor-Worker orchestration, MCP tools, strict rate limiting, and HITL gates."
+version = "2.0.0"
+description = "Local-first, Windows 11 multi-agent personal assistant with parallel swarming, persistent vector knowledge graph, episodic playbooks, watchers, and hardware safeguards."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -22,6 +22,7 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "rich>=13.9.4",
     "typer>=0.13.0",
+    "playwright>=1.48.0",
 ]
 
 [project.scripts]

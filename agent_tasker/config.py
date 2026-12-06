@@ -1,4 +1,4 @@
-"""Configuration management for Agent-Tasker."""
+"""Configuration management for Agent-Tasker (Pass 2)."""
 
 from __future__ import annotations
 
@@ -34,14 +34,25 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-2.0-flash")
 
-    # Orchestration & storage
+    # Orchestration & Swarm Resource Governor
     max_concurrent_workers: int = Field(default=4, ge=1, le=32)
+    max_ram_usage_percent: float = Field(default=85.0, ge=10.0, le=99.0)
+    max_vram_usage_percent: float = Field(default=85.0, ge=10.0, le=99.0)
+    per_task_token_budget: int = Field(default=16000, ge=500, le=500000)
     database_path: str = Field(default="./data/agent_tasker.db")
+
+    # Memory, Playbooks, Vault & Watchers
+    vector_index_dir: str = Field(default="./data/vector_index")
+    playbooks_dir: str = Field(default="./data/playbooks")
+    vault_export_dir: str = Field(default="./vault")
+    watched_inbox_dir: str = Field(default="./inbox")
+    enable_background_daemons: bool = Field(default=True)
+    require_preflight_restore_point: bool = Field(default=True)
 
     # Server protection & ethical crawling
     per_domain_rate_limit_seconds: float = Field(default=2.0, ge=0.0)
     user_agent: str = Field(
-        default="AgentTasker-LocalAssistant/1.0 (Windows NT 10.0; Win64; x64; Ethical-Local-Agent)"
+        default="AgentTasker-LocalAssistant/2.0 (Windows NT 10.0; Win64; x64; Ethical-Local-Agent)"
     )
     strict_robots_txt: bool = Field(default=True)
     max_backoff_retries: int = Field(default=3, ge=0, le=10)
@@ -60,6 +71,13 @@ class Settings(BaseSettings):
         db_path = Path(self.database_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
+
+    def ensure_runtime_dirs(self) -> None:
+        self.ensure_db_dir()
+        Path(self.vector_index_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.playbooks_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.vault_export_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.watched_inbox_dir).mkdir(parents=True, exist_ok=True)
 
 
 def get_settings() -> Settings:
