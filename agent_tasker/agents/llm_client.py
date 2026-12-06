@@ -49,7 +49,8 @@ class LLMClient:
             return None
 
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            timeout = httpx.Timeout(connect=3.0, read=45.0, write=10.0, pool=5.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 if provider == "ollama":
                     target_model = (
                         self.settings.ollama_fast_model
@@ -134,12 +135,14 @@ class LLMClient:
     @staticmethod
     def _extract_json(text: str) -> dict[str, Any] | None:
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
         except Exception:
             match = re.search(r"\{.*\}", text, re.DOTALL)
             if match:
                 try:
-                    return json.loads(match.group(0))
+                    parsed = json.loads(match.group(0))
+                    return parsed if isinstance(parsed, dict) else None
                 except Exception:
                     return None
         return None

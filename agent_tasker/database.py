@@ -5,10 +5,36 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from agent_tasker.schemas import utc_now_iso
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    """Safely deserialize JSON columns without raising on malformed or legacy data."""
+    if raw is None or raw == "":
+        return default.copy() if isinstance(default, (dict, list)) else default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        parsed = json.loads(raw)
+        if isinstance(default, dict) and not isinstance(parsed, dict):
+            return default.copy()
+        if isinstance(default, list) and not isinstance(parsed, list):
+            return default.copy()
+        return parsed
+    except (TypeError, ValueError):
+        return default.copy() if isinstance(default, (dict, list)) else default
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, default=str)
+
+
+def _clamp_limit(limit: int, *, minimum: int = 1, maximum: int = 1000) -> int:
+    return max(minimum, min(int(limit), maximum))
 
 
 class SQLiteStateStore:
@@ -20,15 +46,22 @@ class SQLiteStateStore:
         self._lock = threading.RLock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=30000;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -176,6 +209,14 @@ class SQLiteStateStore:
                     summary_excerpt TEXT NOT NULL,
                     processed_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_subtasks_task_id ON subtasks(task_id);
+                CREATE INDEX IF NOT EXISTS idx_logs_task_id ON logs(task_id);
+                CREATE INDEX IF NOT EXISTS idx_logs_event_type ON logs(event_type);
+                CREATE INDEX IF NOT EXISTS idx_hitl_task_status ON hitl_approvals(task_id, status);
+                CREATE INDEX IF NOT EXISTS idx_kg_docs_source ON kg_documents(source_url);
+                CREATE INDEX IF NOT EXISTS idx_kg_rels_triple ON kg_relationships(source_entity, relation_type, target_entity);
+                CREATE INDEX IF NOT EXISTS idx_inbox_sha256 ON inbox_items(sha256);
                 """
             )
             # Backwards-compatible column migration for existing Pass 1 hitl_approvals tables
@@ -193,6 +234,20 @@ class SQLiteStateStore:
             for col, col_type in migrations.items():
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE hitl_approvals ADD COLUMN {col} {col_type}")
+
+    @staticmethod
+    def _decode_subtask_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["input"] = _safe_json_loads(item.pop("input_json", "{}"), {})
+        item["result"] = _safe_json_loads(item.pop("result_json", "{}"), {})
+        return item
+
+    @staticmethod
+    def _decode_hitl_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["arguments"] = _safe_json_loads(item.pop("arguments_json", "{}"), {})
+        item["signature_verified"] = bool(item.get("signature_verified"))
+        return item
 
     # ---- Tasks ----
 
@@ -217,7 +272,7 @@ class SQLiteStateStore:
             if status is not None and summary is not None:
                 conn.execute(
                     "UPDATE tasks SET status = ?, summary_json = ?, updated_at = ? WHERE id = ?",
-                    (status, json.dumps(summary), now, task_id),
+                    (status, _json_dumps(summary), now, task_id),
                 )
             elif status is not None:
                 conn.execute(
@@ -227,7 +282,7 @@ class SQLiteStateStore:
             elif summary is not None:
                 conn.execute(
                     "UPDATE tasks SET summary_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(summary), now, task_id),
+                    (_json_dumps(summary), now, task_id),
                 )
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
@@ -236,20 +291,37 @@ class SQLiteStateStore:
             if not row:
                 return None
             item = dict(row)
-            item["summary"] = json.loads(item.pop("summary_json") or "{}")
-            item["subtasks"] = self.list_subtasks(task_id)
+            item["summary"] = _safe_json_loads(item.pop("summary_json", "{}"), {})
+            sub_rows = conn.execute(
+                "SELECT * FROM subtasks WHERE task_id = ? ORDER BY created_at ASC", (task_id,)
+            ).fetchall()
+            item["subtasks"] = [self._decode_subtask_row(r) for r in sub_rows]
             return item
 
     def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (capped,)
             ).fetchall()
+            if not rows:
+                return []
+            task_ids = [str(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in task_ids)
+            sub_rows = conn.execute(
+                f"SELECT * FROM subtasks WHERE task_id IN ({placeholders}) ORDER BY created_at ASC",
+                task_ids,
+            ).fetchall()
+            grouped: dict[str, list[dict[str, Any]]] = {tid: [] for tid in task_ids}
+            for sr in sub_rows:
+                decoded = self._decode_subtask_row(sr)
+                grouped.setdefault(decoded["task_id"], []).append(decoded)
+
             results = []
             for row in rows:
                 item = dict(row)
-                item["summary"] = json.loads(item.pop("summary_json") or "{}")
-                item["subtasks"] = self.list_subtasks(item["id"])
+                item["summary"] = _safe_json_loads(item.pop("summary_json", "{}"), {})
+                item["subtasks"] = grouped.get(item["id"], [])
                 results.append(item)
             return results
 
@@ -283,11 +355,18 @@ class SQLiteStateStore:
                     tool_name,
                     status,
                     assigned_worker_id,
-                    json.dumps(arguments),
+                    _json_dumps(arguments),
                     "{}",
                     now,
                 ),
             )
+
+    def get_subtask(self, subtask_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM subtasks WHERE id = ?", (subtask_id,)).fetchone()
+            if not row:
+                return None
+            return self._decode_subtask_row(row)
 
     def update_subtask(
         self,
@@ -305,7 +384,7 @@ class SQLiteStateStore:
                 params.append(status)
             if result is not None:
                 fields.append("result_json = ?")
-                params.append(json.dumps(result))
+                params.append(_json_dumps(result))
             if fallback_attempts is not None:
                 fields.append("fallback_attempts = ?")
                 params.append(fallback_attempts)
@@ -318,6 +397,7 @@ class SQLiteStateStore:
             conn.execute(f"UPDATE subtasks SET {', '.join(fields)} WHERE id = ?", params)
 
     def list_subtasks(self, task_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             if task_id:
                 rows = conn.execute(
@@ -325,15 +405,9 @@ class SQLiteStateStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM subtasks ORDER BY created_at DESC LIMIT ?", (limit,)
+                    "SELECT * FROM subtasks ORDER BY created_at DESC LIMIT ?", (capped,)
                 ).fetchall()
-            results = []
-            for row in rows:
-                item = dict(row)
-                item["input"] = json.loads(item.pop("input_json") or "{}")
-                item["result"] = json.loads(item.pop("result_json") or "{}")
-                results.append(item)
-            return results
+            return [self._decode_subtask_row(row) for row in rows]
 
     # ---- Telemetry & Guardrail Logs ----
 
@@ -361,7 +435,7 @@ class SQLiteStateStore:
                     level.upper(),
                     event_type,
                     message,
-                    json.dumps(metadata or {}),
+                    _json_dumps(metadata or {}),
                     now,
                 ),
             )
@@ -374,6 +448,7 @@ class SQLiteStateStore:
         event_type: str | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         clauses: list[str] = []
         params: list[Any] = []
         if task_id:
@@ -387,7 +462,7 @@ class SQLiteStateStore:
             params.append(event_type)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
+        params.append(capped)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"SELECT * FROM logs {where} ORDER BY id DESC LIMIT ?", params
@@ -395,7 +470,7 @@ class SQLiteStateStore:
             out = []
             for row in rows:
                 item = dict(row)
-                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+                item["metadata"] = _safe_json_loads(item.pop("metadata_json", "{}"), {})
                 out.append(item)
             return out
 
@@ -437,14 +512,43 @@ class SQLiteStateStore:
                     exact_command,
                     risk_level,
                     risk_summary,
-                    json.dumps(arguments),
+                    _json_dumps(arguments),
                     sha256_checksum,
                     publisher_signature,
                     1 if signature_verified else 0,
                     now,
                 ),
             )
-        return self.get_hitl_request(approval_id)  # type: ignore[return-value]
+            row = conn.execute(
+                "SELECT * FROM hitl_approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+            return self._decode_hitl_row(row)  # type: ignore[arg-type]
+
+    def claim_hitl_request(
+        self,
+        approval_id: str,
+        *,
+        expected_status: str = "PENDING_APPROVAL",
+        new_status: str = "EXECUTING",
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE hitl_approvals SET status = ? WHERE id = ? AND status = ?",
+                (new_status, approval_id, expected_status),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute(
+                "SELECT * FROM hitl_approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+            return self._decode_hitl_row(row) if row else None
+
+    def reset_hitl_request_status(self, approval_id: str, status: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE hitl_approvals SET status = ? WHERE id = ?",
+                (status, approval_id),
+            )
 
     def resolve_hitl_request(
         self,
@@ -466,38 +570,39 @@ class SQLiteStateStore:
                 """,
                 (status, now, execution_output, restore_point_id, rollback_command, approval_id),
             )
-        return self.get_hitl_request(approval_id)
+            row = conn.execute(
+                "SELECT * FROM hitl_approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+            return self._decode_hitl_row(row) if row else None
 
     def get_hitl_request(self, approval_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM hitl_approvals WHERE id = ?", (approval_id,)
             ).fetchone()
-            if not row:
-                return None
-            item = dict(row)
-            item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
-            item["signature_verified"] = bool(item.get("signature_verified"))
-            return item
+            return self._decode_hitl_row(row) if row else None
+
+    def list_hitl_requests_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM hitl_approvals WHERE task_id = ? ORDER BY created_at ASC",
+                (task_id,),
+            ).fetchall()
+            return [self._decode_hitl_row(r) for r in rows]
 
     def list_hitl_requests(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             if status:
                 rows = conn.execute(
                     "SELECT * FROM hitl_approvals WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                    (status, limit),
+                    (status, capped),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM hitl_approvals ORDER BY created_at DESC LIMIT ?", (limit,)
+                    "SELECT * FROM hitl_approvals ORDER BY created_at DESC LIMIT ?", (capped,)
                 ).fetchall()
-            out = []
-            for row in rows:
-                item = dict(row)
-                item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
-                item["signature_verified"] = bool(item.get("signature_verified"))
-                out.append(item)
-            return out
+            return [self._decode_hitl_row(row) for row in rows]
 
     # ---- Link Graphs ----
 
@@ -521,9 +626,9 @@ class SQLiteStateStore:
                     graph_id,
                     task_id,
                     root_url,
-                    json.dumps(nodes),
-                    json.dumps(edges),
-                    json.dumps(metrics),
+                    _json_dumps(nodes),
+                    _json_dumps(edges),
+                    _json_dumps(metrics),
                     now,
                 ),
             )
@@ -538,22 +643,23 @@ class SQLiteStateStore:
         }
 
     def list_link_graphs(self, task_id: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             if task_id:
                 rows = conn.execute(
                     "SELECT * FROM link_graphs WHERE task_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (task_id, limit),
+                    (task_id, capped),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM link_graphs ORDER BY created_at DESC LIMIT ?", (limit,)
+                    "SELECT * FROM link_graphs ORDER BY created_at DESC LIMIT ?", (capped,)
                 ).fetchall()
             out = []
             for row in rows:
                 item = dict(row)
-                item["nodes"] = json.loads(item.pop("nodes_json") or "[]")
-                item["edges"] = json.loads(item.pop("edges_json") or "[]")
-                item["metrics"] = json.loads(item.pop("metrics_json") or "{}")
+                item["nodes"] = _safe_json_loads(item.pop("nodes_json", "[]"), [])
+                item["edges"] = _safe_json_loads(item.pop("edges_json", "[]"), [])
+                item["metrics"] = _safe_json_loads(item.pop("metrics_json", "{}"), {})
                 out.append(item)
             return out
 
@@ -571,9 +677,35 @@ class SQLiteStateStore:
         strategy: str,
         embedding: list[float],
         metadata: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> str:
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM kg_documents WHERE source_url = ? AND content = ? LIMIT 1",
+                (source_url, content),
+            ).fetchone()
+            if existing:
+                canonical_id = str(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE kg_documents
+                    SET task_id = COALESCE(?, task_id), title = ?, doc_type = ?, strategy = ?,
+                        embedding_json = ?, metadata_json = ?, created_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        task_id,
+                        title,
+                        doc_type,
+                        strategy,
+                        _json_dumps(embedding),
+                        _json_dumps(metadata or {}),
+                        now,
+                        canonical_id,
+                    ),
+                )
+                return canonical_id
+
             conn.execute(
                 """
                 INSERT INTO kg_documents (
@@ -589,22 +721,29 @@ class SQLiteStateStore:
                     content,
                     doc_type,
                     strategy,
-                    json.dumps(embedding),
-                    json.dumps(metadata or {}),
+                    _json_dumps(embedding),
+                    _json_dumps(metadata or {}),
                     now,
                 ),
             )
+            return doc_id
+
+    def count_kg_documents(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM kg_documents").fetchone()
+            return int(row["cnt"]) if row else 0
 
     def list_kg_documents(self, limit: int = 500) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit, maximum=2000)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM kg_documents ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM kg_documents ORDER BY created_at DESC LIMIT ?", (capped,)
             ).fetchall()
             out = []
             for row in rows:
                 item = dict(row)
-                item["embedding"] = json.loads(item.pop("embedding_json") or "[]")
-                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+                item["embedding"] = _safe_json_loads(item.pop("embedding_json", "[]"), [])
+                item["metadata"] = _safe_json_loads(item.pop("metadata_json", "{}"), {})
                 out.append(item)
             return out
 
@@ -617,9 +756,29 @@ class SQLiteStateStore:
         target_entity: str,
         weight: float = 1.0,
         task_id: str | None = None,
-    ) -> None:
+    ) -> str:
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT id FROM kg_relationships
+                WHERE source_entity = ? AND relation_type = ? AND target_entity = ?
+                LIMIT 1
+                """,
+                (source_entity, relation_type, target_entity),
+            ).fetchone()
+            if existing:
+                canonical_id = str(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE kg_relationships
+                    SET weight = weight + ?, task_id = COALESCE(?, task_id), created_at = ?
+                    WHERE id = ?
+                    """,
+                    (weight, task_id, now, canonical_id),
+                )
+                return canonical_id
+
             conn.execute(
                 """
                 INSERT INTO kg_relationships (
@@ -628,11 +787,18 @@ class SQLiteStateStore:
                 """,
                 (rel_id, source_entity, relation_type, target_entity, weight, task_id, now),
             )
+            return rel_id
+
+    def count_kg_relationships(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM kg_relationships").fetchone()
+            return int(row["cnt"]) if row else 0
 
     def list_kg_relationships(self, limit: int = 200) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit, maximum=2000)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM kg_relationships ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM kg_relationships ORDER BY created_at DESC LIMIT ?", (capped,)
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -666,7 +832,7 @@ class SQLiteStateStore:
                         title,
                         trigger_pattern,
                         obstacle_type,
-                        json.dumps(workaround_steps),
+                        _json_dumps(workaround_steps),
                         markdown_path,
                         json_path,
                         now,
@@ -688,7 +854,7 @@ class SQLiteStateStore:
                         title,
                         trigger_pattern,
                         obstacle_type,
-                        json.dumps(workaround_steps),
+                        _json_dumps(workaround_steps),
                         markdown_path,
                         json_path,
                         now,
@@ -697,18 +863,23 @@ class SQLiteStateStore:
                 )
             row = conn.execute("SELECT * FROM playbooks WHERE slug = ?", (slug,)).fetchone()
             item = dict(row)  # type: ignore[arg-type]
-            item["workaround_steps"] = json.loads(item.pop("workaround_steps_json") or "[]")
+            item["workaround_steps"] = _safe_json_loads(
+                item.pop("workaround_steps_json", "[]"), []
+            )
             return item
 
     def list_playbooks(self, limit: int = 100) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM playbooks ORDER BY updated_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM playbooks ORDER BY updated_at DESC LIMIT ?", (capped,)
             ).fetchall()
             out = []
             for row in rows:
                 item = dict(row)
-                item["workaround_steps"] = json.loads(item.pop("workaround_steps_json") or "[]")
+                item["workaround_steps"] = _safe_json_loads(
+                    item.pop("workaround_steps_json", "[]"), []
+                )
                 out.append(item)
             return out
 
@@ -743,11 +914,14 @@ class SQLiteStateStore:
                     os_profile,
                     snapshot_command,
                     rollback_command,
-                    json.dumps(backup_payload or {}),
+                    _json_dumps(backup_payload or {}),
                     now,
                 ),
             )
-        return self.get_restore_point(restore_id)  # type: ignore[return-value]
+            row = conn.execute("SELECT * FROM restore_points WHERE id = ?", (restore_id,)).fetchone()
+            item = dict(row)  # type: ignore[arg-type]
+            item["backup_payload"] = _safe_json_loads(item.pop("backup_payload_json", "{}"), {})
+            return item
 
     def get_restore_point(self, restore_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
@@ -755,7 +929,28 @@ class SQLiteStateStore:
             if not row:
                 return None
             item = dict(row)
-            item["backup_payload"] = json.loads(item.pop("backup_payload_json") or "{}")
+            item["backup_payload"] = _safe_json_loads(item.pop("backup_payload_json", "{}"), {})
+            return item
+
+    def claim_restore_point(
+        self,
+        restore_id: str,
+        *,
+        expected_status: str = "CREATED",
+        new_status: str = "ROLLING_BACK",
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE restore_points SET status = ? WHERE id = ? AND status = ?",
+                (new_status, restore_id, expected_status),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM restore_points WHERE id = ?", (restore_id,)).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["backup_payload"] = _safe_json_loads(item.pop("backup_payload_json", "{}"), {})
             return item
 
     def mark_restore_point_rolled_back(
@@ -771,17 +966,42 @@ class SQLiteStateStore:
                 """,
                 (now, rollback_output, restore_id),
             )
-        return self.get_restore_point(restore_id)
+            row = conn.execute("SELECT * FROM restore_points WHERE id = ?", (restore_id,)).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["backup_payload"] = _safe_json_loads(item.pop("backup_payload_json", "{}"), {})
+            return item
+
+    def mark_restore_point_failed(
+        self, restore_id: str, error_output: str
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE restore_points
+                SET status = 'FAILED', rollback_output = ?
+                WHERE id = ?
+                """,
+                (error_output, restore_id),
+            )
+            row = conn.execute("SELECT * FROM restore_points WHERE id = ?", (restore_id,)).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["backup_payload"] = _safe_json_loads(item.pop("backup_payload_json", "{}"), {})
+            return item
 
     def list_restore_points(self, limit: int = 100) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM restore_points ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM restore_points ORDER BY created_at DESC LIMIT ?", (capped,)
             ).fetchall()
             out = []
             for row in rows:
                 item = dict(row)
-                item["backup_payload"] = json.loads(item.pop("backup_payload_json") or "{}")
+                item["backup_payload"] = _safe_json_loads(item.pop("backup_payload_json", "{}"), {})
                 out.append(item)
             return out
 
@@ -797,6 +1017,7 @@ class SQLiteStateStore:
         goal: str,
         enabled: bool = True,
         next_run_at: str | None = None,
+        update_if_exists: bool = False,
     ) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             existing = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -815,6 +1036,24 @@ class SQLiteStateStore:
                         goal,
                         1 if enabled else 0,
                         next_run_at or utc_now_iso(),
+                    ),
+                )
+            elif update_if_exists:
+                conn.execute(
+                    """
+                    UPDATE scheduled_jobs
+                    SET name = ?, cron_description = ?, interval_seconds = ?, goal = ?,
+                        enabled = ?, next_run_at = COALESCE(?, next_run_at)
+                    WHERE id = ?
+                    """,
+                    (
+                        name,
+                        cron_description,
+                        interval_seconds,
+                        goal,
+                        1 if enabled else 0,
+                        next_run_at,
+                        job_id,
                     ),
                 )
             row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -907,9 +1146,18 @@ class SQLiteStateStore:
             "processed_at": now,
         }
 
+    def get_inbox_item_by_sha256(self, sha256: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM inbox_items WHERE sha256 = ? ORDER BY processed_at DESC LIMIT 1",
+                (sha256,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def list_inbox_items(self, limit: int = 100) -> list[dict[str, Any]]:
+        capped = _clamp_limit(limit)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM inbox_items ORDER BY processed_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM inbox_items ORDER BY processed_at DESC LIMIT ?", (capped,)
             ).fetchall()
             return [dict(r) for r in rows]

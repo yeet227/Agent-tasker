@@ -120,23 +120,26 @@ class MCPToolRegistry:
             sha256_checksum: str | None = args.get("expected_sha256") or args.get("sha256")
             publisher_sig: str | None = args.get("publisher")
             sig_verified = False
+            effective_risk_level = tool.risk_level
+            effective_risk_summary = str(args.get("risk_summary") or tool.risk_summary)
             if name in {"stage_package_update", "stage_driver_update"}:
                 artifact = str(
                     args.get("package_id") or args.get("device_name") or exact_command
                 )
-                default_pub = (
-                    "CN=Microsoft Corporation"
-                    if "Microsoft" in artifact or "PowerToys" in artifact
-                    else (
-                        "CN=Intel Corporation"
-                        if "Intel" in artifact
-                        else (
-                            "CN=Realtek Semiconductor Corp."
-                            if "Realtek" in artifact
-                            else "CN=GitForWindows"
-                        )
-                    )
-                )
+                art_lower = artifact.lower()
+                if "microsoft" in art_lower or "powertoys" in art_lower or "windowsterminal" in art_lower:
+                    default_pub: str | None = "CN=Microsoft Corporation"
+                elif "intel" in art_lower:
+                    default_pub = "CN=Intel Corporation"
+                elif "realtek" in art_lower:
+                    default_pub = "CN=Realtek Semiconductor Corp."
+                elif "nvidia" in art_lower:
+                    default_pub = "CN=NVIDIA Corporation"
+                elif "git" in art_lower:
+                    default_pub = "CN=GitForWindows"
+                else:
+                    default_pub = None
+
                 v_report = self.verifier.verify_software_update(
                     target_id=ctx.task_id,
                     artifact_name=artifact,
@@ -147,6 +150,11 @@ class MCPToolRegistry:
                 sha256_checksum = v_report.sha256_actual
                 publisher_sig = v_report.publisher_signature
                 sig_verified = v_report.signature_verified
+                if v_report.status in {"CHECKSUM_MISMATCH", "SIGNATURE_INVALID", "FLAGGED"}:
+                    effective_risk_level = RiskLevel.HIGH
+                    effective_risk_summary = (
+                        f"[VERIFIER {v_report.status}] {v_report.summary} | {effective_risk_summary}"
+                    )
 
             pending = self.hitl.stage_mutation(
                 task_id=ctx.task_id,
@@ -154,8 +162,8 @@ class MCPToolRegistry:
                 worker_id=ctx.worker_id,
                 tool_name=name,
                 exact_command=exact_command,
-                risk_summary=args.get("risk_summary") or tool.risk_summary,
-                risk_level=tool.risk_level,
+                risk_summary=effective_risk_summary,
+                risk_level=effective_risk_level,
                 arguments=args,
                 sha256_checksum=sha256_checksum,
                 publisher_signature=publisher_sig,
@@ -193,10 +201,18 @@ class MCPToolRegistry:
             metadata={"tool_name": name, "category": tool.category.value},
         )
         sig = inspect.signature(tool.handler)
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        call_kwargs = (
+            dict(args)
+            if accepts_kwargs
+            else {k: v for k, v in args.items() if k in sig.parameters and k != "context"}
+        )
         if "context" in sig.parameters:
-            result = tool.handler(**args, context=ctx)
+            result = tool.handler(**call_kwargs, context=ctx)
         else:
-            result = tool.handler(**args)
+            result = tool.handler(**call_kwargs)
         if inspect.isawaitable(result):
             result = await result
 

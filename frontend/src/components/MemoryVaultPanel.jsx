@@ -9,7 +9,10 @@ export default function MemoryVaultPanel({
   onSearch,
 }) {
   const [query, setQuery] = useState("");
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFilePath, setSelectedFilePath] = useState(null);
+
+  const selectedFile =
+    vaultFiles.find((f) => f.relative_path === selectedFilePath) || null;
 
   const handleSearch = (e) => {
     e.preventDefault();
@@ -41,7 +44,7 @@ export default function MemoryVaultPanel({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Semantic query across extracted docs, Windows 11 drivers, MCP, and inbox logs..."
+              placeholder="Semantic query across extracted docs, Windows 10/11 drivers, MCP, and inbox logs..."
               className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
             />
           </div>
@@ -138,7 +141,7 @@ export default function MemoryVaultPanel({
                 <button
                   key={vf.relative_path}
                   type="button"
-                  onClick={() => setSelectedFile(vf)}
+                  onClick={() => setSelectedFilePath(vf.relative_path)}
                   className={`w-full text-left rounded-lg border p-2.5 transition ${
                     selectedFile?.relative_path === vf.relative_path
                       ? "border-sky-500/50 bg-sky-500/10"

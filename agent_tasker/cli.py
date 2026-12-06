@@ -14,7 +14,7 @@ from agent_tasker.agents.supervisor import SupervisorOrchestrator
 from agent_tasker.config import get_settings
 from agent_tasker.watchers.inbox_watcher import InboxFolderWatcher
 
-app = typer.Typer(help="Agent-Tasker v2: Local-first Windows 10/11 multi-agent assistant CLI.")
+app = typer.Typer(help="Agent-Tasker v2.1: Local-first Windows 10/11 multi-agent assistant CLI.")
 hitl_app = typer.Typer(help="Manage Human-in-the-Loop (HITL) pending mutations.")
 memory_app = typer.Typer(help="Query Persistent Vector Knowledge Graph and playbooks.")
 restore_app = typer.Typer(help="Inspect and execute Pre-Flight Restore Point rollbacks.")
@@ -30,8 +30,8 @@ console = Console()
 
 @app.command()
 def serve(
-    host: str = typer.Option(None, help="Bind host (default from .env)"),
-    port: int = typer.Option(None, help="Bind port (default from .env)"),
+    host: str | None = typer.Option(None, help="Bind host (default from .env)"),
+    port: int | None = typer.Option(None, help="Bind port (default from .env)"),
 ) -> None:
     """Start the local FastAPI + React Web Dashboard."""
     settings = get_settings()
@@ -47,7 +47,7 @@ def serve(
 def run(goal: str = typer.Argument(..., help="Plain-English goal for the Supervisor Agent.")) -> None:
     """Assign an open-ended task in plain English to the Supervisor Agent."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
-    console.print(Panel.fit(f"[bold cyan]Goal:[/] {goal}", title="Agent-Tasker v2 Supervisor"))
+    console.print(Panel.fit(f"[bold cyan]Goal:[/] {goal}", title="Agent-Tasker v2.1 Supervisor"))
     task = asyncio.run(orchestrator.run_task(goal))
     console.print(f"[bold]Task ID:[/] {task['id']} | [bold]Status:[/] {task['status']}")
     console.print(task.get("summary", {}).get("report_markdown", ""))
@@ -120,7 +120,11 @@ def hitl_list() -> None:
 def hitl_approve(approval_id: str) -> None:
     """Create Pre-Flight Restore Point and execute a queued SYSTEM_MUTATION request."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
-    updated = orchestrator.hitl.approve_request(approval_id)
+    try:
+        updated = orchestrator.hitl.approve_request(approval_id)
+    except (KeyError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error:[/] {exc}")
+        raise typer.Exit(code=1) from exc
     console.print(f"[green]Approved[/] {updated['id']}: {updated['execution_output']}")
 
 
@@ -128,7 +132,11 @@ def hitl_approve(approval_id: str) -> None:
 def hitl_reject(approval_id: str, reason: str = "Rejected via CLI") -> None:
     """Reject a queued SYSTEM_MUTATION request."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
-    updated = orchestrator.hitl.reject_request(approval_id, reason=reason)
+    try:
+        updated = orchestrator.hitl.reject_request(approval_id, reason=reason)
+    except (KeyError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error:[/] {exc}")
+        raise typer.Exit(code=1) from exc
     console.print(f"[yellow]Rejected[/] {updated['id']}: {updated['execution_output']}")
 
 
@@ -153,7 +161,11 @@ def restore_list() -> None:
 def restore_rollback(restore_id: str) -> None:
     """Trigger one-click rollback for a pre-flight restore point."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
-    res = orchestrator.restore_manager.execute_rollback(restore_id)
+    try:
+        res = orchestrator.restore_manager.execute_rollback(restore_id)
+    except (KeyError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error:[/] {exc}")
+        raise typer.Exit(code=1) from exc
     console.print(f"[yellow]Rolled Back[/] {res['id']}: {res['rollback_output']}")
 
 
@@ -260,11 +272,15 @@ def models_select(
 ) -> None:
     """Select active primary and fast worker models and persist to .env."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
-    res = orchestrator.model_manager.set_active_models(
-        primary_model=primary_model,
-        fast_model=fast,
-        update_env=not no_env,
-    )
+    try:
+        res = orchestrator.model_manager.set_active_models(
+            primary_model=primary_model,
+            fast_model=fast,
+            update_env=not no_env,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/] {exc}")
+        raise typer.Exit(code=1) from exc
     console.print(res)
 
 

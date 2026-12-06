@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import psutil
 
 from agent_tasker.config import Settings
 from agent_tasker.database import SQLiteStateStore
+from agent_tasker.guardrails.governor import SecretCredentialProxy
 from agent_tasker.guardrails.hitl import HITLGatekeeper
 from agent_tasker.models.manager import detect_windows_os_info
 from agent_tasker.schemas import ActionCategory, RiskLevel
@@ -25,6 +29,84 @@ def _run_readonly_cmd(cmd: list[str], timeout: int = 12) -> tuple[int, str, str]
         return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
     except Exception as exc:
         return 1, "", str(exc)
+
+
+def _parse_winget_upgrade_output(out: str) -> list[dict[str, str]]:
+    """
+    Parse `winget upgrade` output reliably even when package names contain spaces
+    (e.g., 'Microsoft PowerToys' or '7-Zip 23.01 (x64)').
+    """
+    findings: list[dict[str, str]] = []
+    if not out:
+        return findings
+
+    lines = out.splitlines()
+    sep_idx = -1
+    id_pos = ver_pos = avail_pos = src_pos = -1
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if re.match(r"^-{5,}$", stripped):
+            sep_idx = idx
+            if idx > 0:
+                header = lines[idx - 1]
+                p_id = header.find("Id")
+                p_ver = header.find("Version")
+                p_avail = header.find("Available")
+                p_src = header.find("Source")
+                if 0 < p_id < p_ver < p_avail:
+                    id_pos, ver_pos, avail_pos, src_pos = p_id, p_ver, p_avail, p_src
+            break
+
+    data_lines = lines[sep_idx + 1 :] if sep_idx >= 0 else lines
+    for raw_line in data_lines:
+        clean_line = raw_line.strip()
+        if not clean_line or re.match(r"^-{3,}$", clean_line):
+            continue
+        low = clean_line.lower()
+        if (
+            "upgrades available" in low
+            or "upgrade available" in low
+            or "the following packages" in low
+            or (clean_line.startswith("Name") and "Id" in clean_line and "Version" in clean_line)
+        ):
+            continue
+
+        # 1. Multi-space delimiter parsing preserves multi-word names safely
+        cols = re.split(r"\s{2,}", clean_line)
+        name = pkg_id = inst_v = avail_v = ""
+        if len(cols) >= 4 and " " not in cols[1]:
+            name, pkg_id, inst_v, avail_v = cols[0], cols[1], cols[2], cols[3]
+        elif 0 < id_pos < ver_pos < avail_pos and len(raw_line) > avail_pos:
+            # 2. Fixed-width column slice fallback when columns touch with a single space
+            name = raw_line[:id_pos].strip()
+            pkg_id = raw_line[id_pos:ver_pos].strip()
+            inst_v = raw_line[ver_pos:avail_pos].strip()
+            avail_slice = (
+                raw_line[avail_pos:src_pos] if src_pos > avail_pos else raw_line[avail_pos:]
+            ).strip()
+            avail_v = avail_slice.split()[0] if avail_slice else ""
+        else:
+            # 3. Single-space delimited fallback for legacy/simple outputs
+            parts = clean_line.split()
+            if len(parts) >= 4 and "." in parts[1]:
+                name, pkg_id, inst_v, avail_v = parts[0], parts[1], parts[2], parts[3]
+
+        if not pkg_id or " " in pkg_id or pkg_id.startswith("<"):
+            continue
+        findings.append(
+            {
+                "name": name or pkg_id,
+                "package_id": pkg_id,
+                "installed_version": inst_v or "installed",
+                "available_version": avail_v or "latest",
+                "source": "winget",
+                "suggested_command": (
+                    f"winget upgrade --id {pkg_id} --exact --silent --accept-package-agreements"
+                ),
+            }
+        )
+    return findings
 
 
 def _windows_baseline_packages(use_choco: bool = False) -> list[dict[str, str]]:
@@ -151,7 +233,19 @@ class SystemInspectorService:
 
     def inspect_os_health(self) -> dict[str, Any]:
         vm = psutil.virtual_memory()
-        disk = psutil.disk_usage(str(Path.home()))
+        disk = None
+        for probe_path in (
+            str(Path.home()),
+            str(Path.cwd()),
+            os.environ.get("SystemDrive", "C:") + "\\" if platform.system() == "Windows" else "/",
+        ):
+            try:
+                disk = psutil.disk_usage(probe_path)
+                break
+            except OSError:
+                continue
+        if disk is None:
+            disk = psutil.disk_usage("/")
         cpu_pct = psutil.cpu_percent(interval=0.1)
         os_info = detect_windows_os_info(self.settings.target_os_profile)
 
@@ -230,19 +324,7 @@ class SystemInspectorService:
                     ["winget", "upgrade", "--include-unknown", "--accept-source-agreements"]
                 )
                 raw_output = out or err
-                for line in out.splitlines():
-                    parts = line.split()
-                    if len(parts) >= 4 and "." in parts[1]:
-                        native_findings.append(
-                            {
-                                "name": parts[0],
-                                "package_id": parts[1],
-                                "installed_version": parts[2],
-                                "available_version": parts[3],
-                                "source": "winget",
-                                "suggested_command": f"winget upgrade --id {parts[1]} --exact --silent --accept-package-agreements",
-                            }
-                        )
+                native_findings.extend(_parse_winget_upgrade_output(out))
             elif has_choco:
                 code, out, err = runner(["choco", "outdated", "-r"])
                 raw_output = out or err
@@ -263,7 +345,7 @@ class SystemInspectorService:
                             )
             else:
                 winget_install_hint = (
-                    "winget is not installed on this Windows 10 host. Install App Installer "
+                    f"winget is not installed on this {os_info['os_edition']} host. Install App Installer "
                     "from Microsoft Store or https://aka.ms/getwinget, or install Chocolatey."
                 )
                 if shutil.which("powershell") or cmd_runner is not None:
@@ -330,7 +412,9 @@ class SystemInspectorService:
             native_findings
             if host_os == "Windows" and native_findings
             else (
-                _windows_baseline_packages(use_choco=(host_os == "Windows" and has_choco and not has_winget))
+                _windows_baseline_packages(
+                    use_choco=(host_os == "Windows" and has_choco and not has_winget)
+                )
                 if use_windows_preview
                 else native_findings
             )
@@ -491,9 +575,24 @@ def register_system_inspector_tools(
         return f"Write file '{path}' ({len(str(args.get('content', '')))} bytes)"
 
     def _execute_file_mod(args: dict[str, Any]) -> dict[str, Any]:
-        target = Path(str(args["path"]))
+        raw_path = str(args.get("path", "")).strip()
+        if not raw_path:
+            raise ValueError("stage_file_modification requires a non-empty 'path'.")
+        SecretCredentialProxy(store=store).validate_arguments(
+            "stage_file_modification", {"path": raw_path}
+        )
+        target = Path(raw_path)
+        if target.exists() and target.is_dir():
+            raise ValueError(f"Target path '{target}' is a directory, not a file.")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(args.get("content", "")), encoding="utf-8")
+        tmp_path = target.parent / f".{target.name}.tmp.{uuid4().hex[:8]}"
+        try:
+            tmp_path.write_text(str(args.get("content", "")), encoding="utf-8")
+            os.replace(tmp_path, target)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
         return {"output": f"Wrote {target} successfully."}
 
     hitl.register_mutation_executor("stage_file_modification", _execute_file_mod)

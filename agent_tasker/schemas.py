@@ -40,6 +40,7 @@ class HITLStatus(str, Enum):
     PENDING_APPROVAL = "PENDING_APPROVAL"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
+    FAILED = "FAILED"
 
 
 class RiskLevel(str, Enum):

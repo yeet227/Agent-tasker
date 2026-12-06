@@ -11,6 +11,7 @@ const STATUS_BADGE = {
   PENDING_APPROVAL: "bg-amber-500/15 text-amber-300 border-amber-500/40",
   APPROVED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40",
   REJECTED: "bg-rose-500/15 text-rose-300 border-rose-500/40",
+  FAILED: "bg-rose-500/15 text-rose-300 border-rose-500/40",
 };
 
 export default function HITLQueuePanel({
@@ -50,8 +51,8 @@ export default function HITLQueuePanel({
           <ShieldAlert className="mx-auto mb-2 h-7 w-7 text-slate-500" />
           <p className="text-sm text-slate-300">Approval queue is currently empty</p>
           <p className="mt-1 text-xs text-slate-500">
-            Stage a Windows 11 winget/driver update from the System Inspector or ask the Supervisor
-            to update packages or drivers.
+            Stage a Windows 10/11 winget, Chocolatey, or PnP driver update from the System Inspector
+            or ask the Supervisor to update packages or drivers.
           </p>
         </div>
       ) : (
@@ -86,12 +87,17 @@ export default function HITLQueuePanel({
                     >
                       RISK: {item.risk_level}
                     </span>
-                    {item.signature_verified && (
+                    {item.signature_verified ? (
                       <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
                         <ShieldCheck className="h-3 w-3" />
                         SIG VERIFIED ({item.publisher_signature})
                       </span>
-                    )}
+                    ) : (item.publisher_signature || item.sha256_checksum) ? (
+                      <span className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] text-rose-300">
+                        <ShieldAlert className="h-3 w-3" />
+                        UNVERIFIED SIGNATURE ({item.publisher_signature || "Unsigned"})
+                      </span>
+                    ) : null}
                     <span className="font-mono text-xs text-slate-400">{item.tool_name}</span>
                   </div>
                   <span className="font-mono text-[11px] text-slate-500">{item.worker_id}</span>

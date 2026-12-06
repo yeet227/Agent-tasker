@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
 
 from agent_tasker.database import SQLiteStateStore
+from agent_tasker.guardrails.governor import SecretCredentialProxy
 from agent_tasker.schemas import utc_now_iso
 
 _EMBED_DIM = 256
@@ -78,6 +81,7 @@ class LocalVectorKnowledgeGraph:
         self.index_dir = Path(index_dir)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.index_dir / "index_manifest.json"
+        self._lock = threading.Lock()
 
     def add_document(
         self,
@@ -90,28 +94,31 @@ class LocalVectorKnowledgeGraph:
         task_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        doc_id = str(uuid4())
-        combined = f"{title}\n{source_url}\n{content[:3000]}"
+        safe_title = SecretCredentialProxy.redact_secrets(str(title or ""))
+        safe_content = SecretCredentialProxy.redact_secrets(str(content or ""))[:3500]
+        safe_url = SecretCredentialProxy.redact_secrets(str(source_url or ""))
+
+        combined = f"{safe_title}\n{safe_url}\n{safe_content[:3000]}"
         embedding = compute_embedding(combined)
-        entities = extract_entities(combined, source_url=source_url)
+        entities = extract_entities(combined, source_url=safe_url)
 
         meta = dict(metadata or {})
         meta["entities"] = entities
 
-        self.store.add_kg_document(
-            doc_id=doc_id,
+        canonical_id = self.store.add_kg_document(
+            doc_id=str(uuid4()),
             task_id=task_id,
-            source_url=source_url,
-            title=title,
-            content=content[:3500],
+            source_url=safe_url,
+            title=safe_title,
+            content=safe_content,
             doc_type=doc_type,
             strategy=strategy,
             embedding=embedding,
             metadata=meta,
         )
 
-        # Persist cross-session entity relationships
-        root_entity = urlparse(source_url).netloc.lower() or title[:48]
+        # Persist deduplicated cross-session entity relationships
+        root_entity = urlparse(safe_url).netloc.lower() or safe_title[:48]
         for ent in entities:
             if ent != root_entity:
                 self.store.add_kg_relationship(
@@ -124,7 +131,12 @@ class LocalVectorKnowledgeGraph:
                 )
 
         self._write_manifest()
-        return {"doc_id": doc_id, "title": title, "source_url": source_url, "entities": entities}
+        return {
+            "doc_id": canonical_id,
+            "title": safe_title,
+            "source_url": safe_url,
+            "entities": entities,
+        }
 
     def add_link_relationships(
         self,
@@ -180,11 +192,11 @@ class LocalVectorKnowledgeGraph:
         return scored[:top_k]
 
     def get_graph_overview(self) -> dict[str, Any]:
-        docs = self.store.list_kg_documents(limit=100)
-        rels = self.store.list_kg_relationships(limit=150)
+        docs = self.store.list_kg_documents(limit=15)
+        rels = self.store.list_kg_relationships(limit=50)
         return {
-            "total_documents": len(docs),
-            "total_relationships": len(rels),
+            "total_documents": self.store.count_kg_documents(),
+            "total_relationships": self.store.count_kg_relationships(),
             "recent_documents": [
                 {
                     "doc_id": d["id"],
@@ -194,21 +206,28 @@ class LocalVectorKnowledgeGraph:
                     "entities": d.get("metadata", {}).get("entities", []),
                     "created_at": d["created_at"],
                 }
-                for d in docs[:15]
+                for d in docs
             ],
-            "relationships": rels[:50],
+            "relationships": rels,
         }
 
     def _write_manifest(self) -> None:
-        docs = self.store.list_kg_documents(limit=1000)
-        self.manifest_path.write_text(
-            json.dumps(
-                {
-                    "index_backend": "sqlite-vector-256d",
-                    "document_count": len(docs),
-                    "updated_at": utc_now_iso(),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        doc_count = self.store.count_kg_documents()
+        payload = json.dumps(
+            {
+                "index_backend": "sqlite-vector-256d",
+                "document_count": doc_count,
+                "updated_at": utc_now_iso(),
+            },
+            indent=2,
         )
+        with self._lock:
+            self.index_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.manifest_path.with_name(f".{self.manifest_path.name}.tmp.{uuid4().hex[:8]}")
+            try:
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, self.manifest_path)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise

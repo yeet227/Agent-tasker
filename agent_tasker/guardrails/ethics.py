@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -90,8 +91,9 @@ class EthicalGuardrailEngine:
         task_id: str | None = None,
         worker_id: str | None = None,
     ) -> None:
+        safe_text = str(text or "")
         for rule in _PROHIBITED_RULES:
-            if rule.pattern.search(text):
+            if rule.pattern.search(safe_text):
                 if self.store is not None:
                     self.store.add_log(
                         level="ERROR",
@@ -99,7 +101,7 @@ class EthicalGuardrailEngine:
                         message=f"Blocked by {rule.category}: {rule.reason}",
                         task_id=task_id,
                         worker_id=worker_id,
-                        metadata={"category": rule.category, "excerpt": text[:200]},
+                        metadata={"category": rule.category, "excerpt": safe_text[:200]},
                     )
                 raise EthicalBoundaryViolation(rule.category, rule.reason)
 
@@ -111,5 +113,5 @@ class EthicalGuardrailEngine:
         task_id: str | None = None,
         worker_id: str | None = None,
     ) -> None:
-        serialized = f"{tool_name} " + " ".join(f"{k}={v}" for k, v in arguments.items())
+        serialized = f"{tool_name} " + json.dumps(arguments or {}, default=str)
         self.validate_text(serialized, task_id=task_id, worker_id=worker_id)

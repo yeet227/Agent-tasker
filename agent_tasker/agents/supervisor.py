@@ -43,6 +43,16 @@ from agent_tasker.tools.mcp_registry import (
 _URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 
 
+def _extract_urls(text: str) -> list[str]:
+    raw = _URL_RE.findall(text or "")
+    cleaned: list[str] = []
+    for candidate in raw:
+        stripped = candidate.rstrip(".,;:!?)]}>\"'")
+        if stripped:
+            cleaned.append(stripped)
+    return cleaned
+
+
 class SupervisorState(TypedDict, total=False):
     task_id: str
     goal: str
@@ -144,10 +154,9 @@ class SupervisorOrchestrator:
             self.credential_proxy.validate_arguments(
                 "supervisor_goal", {"goal": goal}, task_id=task_id, worker_id="supervisor"
             )
-            self.governor.check_resources(
+            self.governor.check_and_reserve_tokens(
                 task_id=task_id, requested_tokens=300, worker_id="supervisor"
             )
-            self.governor.record_tokens(task_id, 300)
             self.store.update_task(task_id, status=TaskStatus.RUNNING.value)
             self.store.add_log(
                 level="INFO",
@@ -174,14 +183,13 @@ class SupervisorOrchestrator:
         self, task_id: str, goal: str, matched_playbooks: list[dict[str, Any]]
     ) -> list[SubtaskSpecSchema]:
         lowered = goal.lower()
-        urls = _URL_RE.findall(goal)
+        urls = _extract_urls(goal)
         specs: list[SubtaskSpecSchema] = []
 
         playbook_fallbacks: list[str] = []
         for pb in matched_playbooks:
             for step in pb.get("workaround_steps", []):
-                found = _URL_RE.findall(step)
-                playbook_fallbacks.extend(found)
+                playbook_fallbacks.extend(_extract_urls(step))
 
         wants_system = any(
             kw in lowered
@@ -392,8 +400,12 @@ class SupervisorOrchestrator:
         valid_tools = {t["name"] for t in self.registry.list_tools()}
         if llm_plan and isinstance(llm_plan.get("subtasks"), list):
             for raw in llm_plan["subtasks"][:8]:
+                if not isinstance(raw, dict):
+                    continue
                 t_name = raw.get("tool_name")
                 w_type = raw.get("worker_type")
+                raw_args = raw.get("arguments")
+                safe_args = dict(raw_args) if isinstance(raw_args, dict) else {}
                 if t_name in valid_tools and w_type in {
                     "web_researcher",
                     "playwright_browser",
@@ -406,8 +418,8 @@ class SupervisorOrchestrator:
                             worker_type=w_type,
                             title=str(raw.get("title") or t_name),
                             tool_name=t_name,
-                            arguments=dict(raw.get("arguments") or {}),
-                            strategy=raw.get("strategy"),
+                            arguments=safe_args,
+                            strategy=raw.get("strategy") if isinstance(raw.get("strategy"), str) else None,
                         )
                     )
 
@@ -454,10 +466,9 @@ class SupervisorOrchestrator:
             )
             async with semaphore:
                 try:
-                    self.governor.check_resources(
+                    self.governor.check_and_reserve_tokens(
                         task_id=task_id, requested_tokens=600, worker_id=worker_id
                     )
-                    self.governor.record_tokens(task_id, 600)
                 except ResourceLimitExceededError as exc:
                     err_res = WorkerResultSchema(
                         subtask_id=spec.subtask_id,
@@ -622,6 +633,9 @@ class SupervisorOrchestrator:
         )
 
         merged_sections, all_sources = self._deduplicate_sections(results)
+        clean_sections = self.credential_proxy.sanitize_payload(merged_sections)
+        clean_sources = [self.credential_proxy.redact_secrets(str(s)) for s in all_sources]
+
         strategies_used = sorted(
             {
                 str(r.get("strategy"))
@@ -634,7 +648,7 @@ class SupervisorOrchestrator:
         if strategies_used:
             report_sections.append(
                 f"**Swarm Discovery Strategies:** {', '.join(f'`{s}`' for s in strategies_used)} "
-                f"({len(merged_sections)} deduplicated source section(s))"
+                f"({len(clean_sections)} deduplicated source section(s))"
             )
 
         hitl_ids: list[str] = []
@@ -666,11 +680,11 @@ class SupervisorOrchestrator:
 
             hitl_ids.extend(r.get("hitl_request_ids", []))
             report_sections.append(f"### [{r['worker_type']}] {r['title']} ({r['status']})")
-            report_sections.append(out.get("summary") or "Completed.")
+            report_sections.append(str(out.get("summary") or "Completed."))
 
         # Persist extracted documents into Local Vector Knowledge Graph
         kg_indexed = 0
-        for sec in merged_sections:
+        for sec in clean_sections:
             self.knowledge_graph.add_document(
                 title=str(sec.get("title", "Untitled")),
                 content=str(sec.get("excerpt", "")),
@@ -683,44 +697,53 @@ class SupervisorOrchestrator:
 
         # Run Verifier / Critic audit on research claims when sources exist
         verification_report: dict[str, Any] | None = None
-        if merged_sections:
-            claims_blob = "\n".join(str(sec.get("excerpt", "")) for sec in merged_sections)
+        if clean_sections:
+            claims_blob = "\n".join(str(sec.get("excerpt", "")) for sec in clean_sections)
             ver = self.verifier.verify_research_claims(
                 target_id=task_id,
                 claims_text=claims_blob,
-                sources_data=merged_sections,
+                sources_data=clean_sections,
                 task_id=task_id,
             )
             verification_report = ver.model_dump()
             report_sections.append(f"### [verifier_agent] Pre-Delivery Audit ({ver.status})\n{ver.summary}")
 
-        report_markdown = "\n\n".join(report_sections)
+        report_markdown = self.credential_proxy.redact_secrets("\n\n".join(report_sections))
         summary: dict[str, Any] = {
             "worker_count": len(results),
             "strategies_used": strategies_used,
-            "deduplicated_sections": len(merged_sections),
+            "deduplicated_sections": len(clean_sections),
             "kg_indexed_count": kg_indexed,
             "fallback_recoveries": fallback_count,
             "playbooks_saved": len(saved_playbooks),
             "pending_hitl_approvals": len(hitl_ids),
             "hitl_request_ids": hitl_ids,
-            "sources": all_sources,
+            "sources": clean_sources,
             "verification": verification_report,
             "tokens_used": self.governor.get_task_tokens(task_id),
             "report_markdown": report_markdown,
         }
         self.store.update_task(task_id, status=final_status, summary=summary)
 
-        # Auto-export Obsidian / VS Code Markdown Vault note with [[wiki-style]] backlinks
+        # Auto-export Obsidian / VS Code Markdown Vault note without letting disk hiccups break task state
         task_record = self.store.get_task(task_id)
         if task_record:
-            vault_export = self.vault_exporter.export_task_to_vault(
-                task_record,
-                verification_report=verification_report,
-                playbooks=saved_playbooks,
-            )
-            summary["vault_export"] = vault_export
-            self.store.update_task(task_id, status=final_status, summary=summary)
+            try:
+                vault_export = self.vault_exporter.export_task_to_vault(
+                    task_record,
+                    verification_report=verification_report,
+                    playbooks=saved_playbooks,
+                )
+                summary["vault_export"] = vault_export
+                self.store.update_task(task_id, status=final_status, summary=summary)
+            except Exception as exc:
+                self.store.add_log(
+                    level="WARNING",
+                    event_type="VAULT_EXPORT_WARNING",
+                    message=f"Markdown vault export warning for task '{task_id}': {exc}",
+                    task_id=task_id,
+                    worker_id="vault-exporter",
+                )
 
         self.store.add_log(
             level="INFO",
@@ -740,9 +763,10 @@ class SupervisorOrchestrator:
         goal: str,
         *,
         preplanned_subtasks: list[SubtaskSpecSchema] | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         """Run a goal end-to-end through the LangGraph Supervisor-Worker state machine."""
-        task_id = str(uuid4())
+        task_id = task_id or str(uuid4())
         self.store.create_task(
             task_id=task_id,
             goal=goal,
@@ -756,10 +780,9 @@ class SupervisorOrchestrator:
                 self.credential_proxy.validate_arguments(
                     "supervisor_goal", {"goal": goal}, task_id=task_id, worker_id="supervisor"
                 )
-                self.governor.check_resources(
+                self.governor.check_and_reserve_tokens(
                     task_id=task_id, requested_tokens=300, worker_id="supervisor"
                 )
-                self.governor.record_tokens(task_id, 300)
                 self.store.update_task(task_id, status=TaskStatus.RUNNING.value)
                 for idx, spec in enumerate(preplanned_subtasks, start=1):
                     spec.task_id = task_id
@@ -796,9 +819,48 @@ class SupervisorOrchestrator:
                 self.store.update_task(
                     task_id,
                     status=TaskStatus.BLOCKED.value,
-                    summary={"headline": type(exc).__name__, "reason": str(exc)},
+                    summary={
+                        "headline": type(exc).__name__,
+                        "reason": str(exc),
+                        "report_markdown": f"## Task Blocked\n\n{exc}",
+                    },
+                )
+            except Exception as exc:
+                self.store.add_log(
+                    level="ERROR",
+                    event_type="SUPERVISOR_TASK_FAILED",
+                    message=f"Unexpected task failure: {exc}",
+                    task_id=task_id,
+                    worker_id="supervisor",
+                )
+                self.store.update_task(
+                    task_id,
+                    status=TaskStatus.FAILED.value,
+                    summary={
+                        "headline": f"Failed [{type(exc).__name__}]",
+                        "reason": str(exc),
+                        "report_markdown": f"## Task Failed\n\n{exc}",
+                    },
                 )
             return self.store.get_task(task_id)  # type: ignore[return-value]
 
-        await self._graph.ainvoke({"task_id": task_id, "goal": goal})
+        try:
+            await self._graph.ainvoke({"task_id": task_id, "goal": goal})
+        except Exception as exc:
+            self.store.add_log(
+                level="ERROR",
+                event_type="SUPERVISOR_TASK_FAILED",
+                message=f"Unexpected LangGraph execution failure: {exc}",
+                task_id=task_id,
+                worker_id="supervisor",
+            )
+            self.store.update_task(
+                task_id,
+                status=TaskStatus.FAILED.value,
+                summary={
+                    "headline": f"Failed [{type(exc).__name__}]",
+                    "reason": str(exc),
+                    "report_markdown": f"## Task Failed\n\n{exc}",
+                },
+            )
         return self.store.get_task(task_id)  # type: ignore[return-value]

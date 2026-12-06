@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -45,7 +44,7 @@ class PlaywrightBrowserService:
     ) -> dict[str, Any]:
         ctx = context or ToolExecutionContext()
         parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"}:
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("PlaywrightBrowserWorker only permits http:// and https:// URLs.")
 
         # 1. Enforce robots.txt, per-domain 1 req / 2s rate-limit, User-Agent, and 429/503 backoff
@@ -67,46 +66,55 @@ class PlaywrightBrowserService:
         try:
             from playwright.async_api import async_playwright
 
+            await self.request_manager._acquire_domain_slot(
+                domain, task_id=ctx.task_id, worker_id=ctx.worker_id
+            )
             async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-                )
-                # Isolated, cookie-less, download-disabled ephemeral browser context
-                browser_ctx = await browser.new_context(
-                    user_agent=self.request_manager.user_agent,
-                    accept_downloads=False,
-                    service_workers="block",
-                    java_script_enabled=True,
-                )
-                page = await browser_ctx.new_page()
-                await page.route(
-                    "**/*",
-                    lambda route: (
-                        route.continue_()
-                        if route.request.url.startswith(("http://", "https://"))
-                        else route.abort()
-                    ),
-                )
-                await page.goto(url, wait_until="domcontentloaded", timeout=12000)
-                if wait_selector:
-                    try:
-                        await page.wait_for_selector(wait_selector, timeout=3000)
-                    except Exception:
-                        pass
-                html_content = await page.content()
-                title = await page.title()
-                if extract_links:
-                    hrefs = await page.eval_on_selector_all(
-                        "a[href]", "els => els.map(e => e.getAttribute('href'))"
+                browser = None
+                browser_ctx = None
+                try:
+                    browser = await p.chromium.launch(
+                        headless=True,
+                        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
                     )
-                    for h in hrefs[:25]:
-                        if h:
-                            joined = urljoin(url, str(h))
-                            if joined.startswith(("http://", "https://")):
-                                dynamic_links.append(joined)
-                await browser_ctx.close()
-                await browser.close()
+                    # Isolated, cookie-less, download-disabled ephemeral browser context
+                    browser_ctx = await browser.new_context(
+                        user_agent=self.request_manager.user_agent,
+                        accept_downloads=False,
+                        service_workers="block",
+                        java_script_enabled=True,
+                    )
+                    page = await browser_ctx.new_page()
+                    await page.route(
+                        "**/*",
+                        lambda route: (
+                            route.continue_()
+                            if route.request.url.startswith(("http://", "https://"))
+                            else route.abort()
+                        ),
+                    )
+                    await page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                    if wait_selector:
+                        try:
+                            await page.wait_for_selector(wait_selector, timeout=3000)
+                        except Exception:
+                            pass
+                    html_content = await page.content()
+                    title = await page.title()
+                    if extract_links:
+                        hrefs = await page.eval_on_selector_all(
+                            "a[href]", "els => els.map(e => e.getAttribute('href'))"
+                        )
+                        for h in hrefs[:25]:
+                            if h:
+                                joined = urljoin(url, str(h))
+                                if joined.startswith(("http://", "https://")):
+                                    dynamic_links.append(joined)
+                finally:
+                    if browser_ctx is not None:
+                        await browser_ctx.close()
+                    if browser is not None:
+                        await browser.close()
         except Exception as pw_exc:
             # Graceful fallback to HTTP HTML + Next.js/JSON-LD script hydration parsing
             rendered_mode = f"http_dom_fallback ({type(pw_exc).__name__})"
@@ -161,11 +169,6 @@ class PlaywrightBrowserService:
             "dynamic_links": list(dict.fromkeys(dynamic_links)),
             "rendered_mode": rendered_mode,
         }
-
-
-class _DummyClientProxy:
-    def __init__(self, mgr: OutboundRequestManager) -> None:
-        self.mgr = mgr
 
 
 def register_playwright_tools(

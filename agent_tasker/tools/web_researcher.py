@@ -65,13 +65,16 @@ def extract_clean_text_from_html(html: str, max_chars: int = 4000) -> tuple[str,
 
 def extract_text_from_pdf_bytes(pdf_bytes: bytes, max_chars: int = 4000) -> str:
     """Extract readable text from PDF bytes using pypdf."""
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    chunks: list[str] = []
-    for idx, page in enumerate(reader.pages[:15]):
-        page_text = (page.extract_text() or "").strip()
-        if page_text:
-            chunks.append(f"[Page {idx + 1}] {page_text}")
-    return "\n\n".join(chunks)[:max_chars]
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        chunks: list[str] = []
+        for idx, page in enumerate(reader.pages[:15]):
+            page_text = (page.extract_text() or "").strip()
+            if page_text:
+                chunks.append(f"[Page {idx + 1}] {page_text}")
+        return "\n\n".join(chunks)[:max_chars]
+    except Exception as exc:
+        raise RuntimeError(f"PDF_PARSE_ERROR: {exc}") from exc
 
 
 def _pick_offline_kb_entry(query_or_url: str) -> dict[str, str]:
@@ -151,8 +154,12 @@ class WebResearcherService:
         if "json" in ctype:
             try:
                 parsed = json.loads(resp.text)
-                summary = parsed.get("extract") or json.dumps(parsed, indent=2)[:3500]
-                title = parsed.get("title") or url
+                if isinstance(parsed, dict):
+                    summary = parsed.get("extract") or json.dumps(parsed, indent=2)[:3500]
+                    title = parsed.get("title") or url
+                else:
+                    summary = json.dumps(parsed, indent=2)[:3500]
+                    title = url
                 return "JSON_API", str(title), str(summary)
             except Exception:
                 return "TEXT", url, resp.text[:3500]
@@ -170,13 +177,19 @@ class WebResearcherService:
         context: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         ctx = context or ToolExecutionContext()
+        query = (query or "").strip()
+        url = (url or "").strip() or None
+        if not url and not query:
+            raise ValueError("Either 'query' or 'url' must be provided.")
+
+        query_words = query.split()
         targets: list[str] = []
         if url:
             targets.append(url)
         elif query:
-            slug = quote(query.strip().replace(" ", "_"))
+            slug = quote(query.replace(" ", "_"))
             if strategy == "github_repos":
-                q_encoded = quote(query.strip())
+                q_encoded = quote(query)
                 targets.append(
                     f"https://api.github.com/search/repositories?q={q_encoded}&per_page=3"
                 )
@@ -187,8 +200,8 @@ class WebResearcherService:
                 targets.append(
                     f"https://archive.org/wayback/available?url={quote(domain_hint, safe='')}"
                 )
-            elif strategy == "search_operators":
-                core = quote(query.strip().split()[0])
+            elif strategy == "search_operators" and query_words:
+                core = quote(query_words[0])
                 targets.append(f"https://en.wikipedia.org/api/rest_v1/page/summary/{core}")
             else:
                 targets.append(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}")
@@ -196,9 +209,9 @@ class WebResearcherService:
         candidate_fallbacks = list(fallback_targets or [])
         if url:
             candidate_fallbacks.append(f"https://archive.org/wayback/available?url={quote(url, safe='')}")
-        if query and not any("wikipedia.org" in t for t in candidate_fallbacks):
+        if query_words and not any("wikipedia.org" in t for t in candidate_fallbacks):
             candidate_fallbacks.append(
-                f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(query.strip().split()[0])}"
+                f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(query_words[0])}"
             )
 
         fallback_history: list[dict[str, Any]] = []
@@ -206,7 +219,7 @@ class WebResearcherService:
         extracted_sections: list[dict[str, str]] = []
         primary_obstacle: str | None = None
 
-        primary = targets[0] if targets else query
+        primary = targets[0]
         try:
             if "archive.org/wayback/available" in primary:
                 wb_resp = await self.request_manager.get(
@@ -214,11 +227,14 @@ class WebResearcherService:
                 )
                 if wb_resp.status_code >= 400:
                     raise RuntimeError(f"HTTP {wb_resp.status_code}")
-                wb_data = json.loads(wb_resp.text)
+                try:
+                    wb_data = json.loads(wb_resp.text)
+                except Exception:
+                    wb_data = {}
                 snapshot = (
-                    wb_data.get("archived_snapshots", {})
-                    .get("closest", {})
-                    .get("url")
+                    ((wb_data.get("archived_snapshots") or {}).get("closest") or {}).get("url")
+                    if isinstance(wb_data, dict)
+                    else None
                 )
                 if not snapshot:
                     raise RuntimeError("WAYBACK_NO_SNAPSHOT")
@@ -256,11 +272,14 @@ class WebResearcherService:
                             alt, task_id=ctx.task_id, worker_id=ctx.worker_id
                         )
                         if wb_resp.status_code == 200:
-                            wb_data = json.loads(wb_resp.text)
+                            try:
+                                wb_data = json.loads(wb_resp.text)
+                            except Exception:
+                                wb_data = {}
                             snapshot = (
-                                wb_data.get("archived_snapshots", {})
-                                .get("closest", {})
-                                .get("url")
+                                ((wb_data.get("archived_snapshots") or {}).get("closest") or {}).get("url")
+                                if isinstance(wb_data, dict)
+                                else None
                             )
                             if snapshot:
                                 doc_type, title, text = await self._fetch_and_parse(

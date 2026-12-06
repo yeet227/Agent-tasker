@@ -5,7 +5,7 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
   if (!data) {
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-center text-sm text-slate-400">
-        Loading Windows 11 & host telemetry...
+        Loading Windows 10/11 & host telemetry...
       </div>
     );
   }
@@ -105,9 +105,9 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
             </h3>
           </div>
           <div className="space-y-2.5">
-            {packages.packages?.map((pkg) => (
+            {packages.packages?.map((pkg, idx) => (
               <div
-                key={pkg.package_id}
+                key={`${pkg.source || "pkg"}-${pkg.package_id}-${idx}`}
                 className="rounded-lg border border-slate-800 bg-slate-950 p-3"
               >
                 <div className="flex items-center justify-between gap-2">
@@ -124,6 +124,7 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
                       onStageMutation("stage_package_update", {
                         package_id: pkg.package_id,
                         version: pkg.available_version,
+                        source: pkg.source,
                         exact_command: pkg.suggested_command,
                         risk_summary: `Upgrade ${pkg.name} (${pkg.installed_version} -> ${pkg.available_version}) via ${pkg.source}.`,
                       })
@@ -149,9 +150,9 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
             </h3>
           </div>
           <div className="space-y-2.5">
-            {drivers.drivers?.map((drv) => (
+            {drivers.drivers?.map((drv, idx) => (
               <div
-                key={`${drv.device_name}-${drv.inf_name}`}
+                key={`${drv.device_name}-${drv.inf_name}-${idx}`}
                 className="rounded-lg border border-slate-800 bg-slate-950 p-3"
               >
                 <div className="flex items-center justify-between gap-2">
@@ -162,7 +163,7 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
                       </span>
                       <span
                         className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                          drv.status === "OUTDATED"
+                          drv.status === "OUTDATED" || drv.status === "UNSIGNED"
                             ? "bg-amber-500/15 text-amber-300"
                             : "bg-emerald-500/15 text-emerald-300"
                         }`}
@@ -181,6 +182,7 @@ export default function SystemInspectorPanel({ data, loading, onRefresh, onStage
                         onStageMutation("stage_driver_update", {
                           device_name: drv.device_name,
                           inf_path: drv.inf_name,
+                          publisher: drv.provider,
                           exact_command: drv.suggested_command,
                           risk_summary: `Install updated signed driver for ${drv.device_name} (${drv.installed_version} -> ${drv.latest_version}).`,
                         })

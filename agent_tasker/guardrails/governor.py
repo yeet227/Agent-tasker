@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Iterator
 
 import psutil
 
@@ -37,8 +38,12 @@ class CredentialAccessViolation(Exception):
 
 _PROTECTED_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(^|[\\/])\.env(\.local|\.prod|\.dev)?$", re.IGNORECASE),
+        re.compile(r"(^|[\\/\s'\"=])\.env(\.local|\.prod|\.dev)?(?=$|[\s'\"}\],;])", re.IGNORECASE),
         "Direct worker access to .env secret configuration is prohibited.",
+    ),
+    (
+        re.compile(r"(^|[\\/\s'\"])\.git[\\/]config(?=$|[\s'\"}\],;])", re.IGNORECASE),
+        "Direct worker access to .git/config credentials is prohibited.",
     ),
     (
         re.compile(
@@ -49,7 +54,7 @@ _PROTECTED_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(\.ssh[\\/](id_rsa|id_ed25519|authorized_keys)|/etc/shadow|\\sam$|ntds\.dit|api[_-]?key)",
+            r"(\.ssh[\\/](id_rsa|id_ed25519|authorized_keys)|/etc/shadow|\\sam(?=$|[\s'\"}\],;])|ntds\.dit|api[_-]?key)",
             re.IGNORECASE,
         ),
         "Direct worker access to private keys, SAM/shadow hives, or raw API credentials is prohibited.",
@@ -61,8 +66,23 @@ _SECRET_SCRUB_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"(?i)(OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GH_TOKEN)\s*=\s*\S+"),
+    re.compile(r"\b(?:gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(
+        r"(?i)\b(OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GH_TOKEN|SLACK_TOKEN|API_KEY)\s*=\s*\S+"
+    ),
 )
+
+
+def _iter_leaf_strings(prefix: str, value: Any) -> Iterator[tuple[str, str]]:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from _iter_leaf_strings(f"{prefix}.{k}", v)
+    elif isinstance(value, (list, tuple, set)):
+        for idx, item in enumerate(value):
+            yield from _iter_leaf_strings(f"{prefix}[{idx}]", item)
+    elif value is not None:
+        yield prefix, str(value)
 
 
 class SecretCredentialProxy:
@@ -70,6 +90,7 @@ class SecretCredentialProxy:
 
     def __init__(self, store: SQLiteStateStore | None = None) -> None:
         self.store = store
+        self._lock = threading.Lock()
         self.blocked_count = 0
 
     def validate_arguments(
@@ -80,22 +101,26 @@ class SecretCredentialProxy:
         task_id: str | None = None,
         worker_id: str | None = None,
     ) -> None:
-        # Allow legitimate write via explicitly HITL-gated stage_file_modification only if not touching .env/cookies
-        for key, value in arguments.items():
-            text = str(value)
-            for pattern, reason in _PROTECTED_PATH_PATTERNS:
-                if pattern.search(text):
-                    self.blocked_count += 1
-                    if self.store is not None:
-                        self.store.add_log(
-                            level="ERROR",
-                            event_type="CREDENTIAL_PROXY_BLOCK",
-                            message=f"SecretCredentialProxy blocked '{tool_name}' ({key}): {reason}",
-                            task_id=task_id,
-                            worker_id=worker_id,
-                            metadata={"tool_name": tool_name, "argument": key, "excerpt": text[:120]},
-                        )
-                    raise CredentialAccessViolation(text[:120], reason)
+        for key, value in (arguments or {}).items():
+            for leaf_key, text in _iter_leaf_strings(str(key), value):
+                for pattern, reason in _PROTECTED_PATH_PATTERNS:
+                    if pattern.search(text):
+                        with self._lock:
+                            self.blocked_count += 1
+                        if self.store is not None:
+                            self.store.add_log(
+                                level="ERROR",
+                                event_type="CREDENTIAL_PROXY_BLOCK",
+                                message=f"SecretCredentialProxy blocked '{tool_name}' ({leaf_key}): {reason}",
+                                task_id=task_id,
+                                worker_id=worker_id,
+                                metadata={
+                                    "tool_name": tool_name,
+                                    "argument": leaf_key,
+                                    "excerpt": text[:120],
+                                },
+                            )
+                        raise CredentialAccessViolation(text[:120], reason)
 
     @staticmethod
     def redact_secrets(text: str) -> str:
@@ -115,7 +140,7 @@ class SecretCredentialProxy:
 
 
 def _default_vram_probe() -> float:
-    """Return GPU VRAM utilization % via nvidia-smi if available, otherwise 0.0%."""
+    """Return peak GPU VRAM utilization % across GPUs via nvidia-smi if available, otherwise 0.0%."""
     if shutil.which("nvidia-smi"):
         try:
             proc = subprocess.run(
@@ -130,11 +155,15 @@ def _default_vram_probe() -> float:
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                line = proc.stdout.strip().splitlines()[0]
-                used_s, total_s = [p.strip() for p in line.split(",")[:2]]
-                used, total = float(used_s), float(total_s)
-                if total > 0:
-                    return round((used / total) * 100.0, 1)
+                max_pct = 0.0
+                for raw_line in proc.stdout.strip().splitlines():
+                    if "," not in raw_line:
+                        continue
+                    used_s, total_s = [p.strip() for p in raw_line.split(",")[:2]]
+                    used, total = float(used_s), float(total_s)
+                    if total > 0:
+                        max_pct = max(max_pct, round((used / total) * 100.0, 1))
+                return max_pct
         except Exception:
             pass
     return 0.0
@@ -155,26 +184,32 @@ class SwarmResourceGovernor:
         self.store = store
         self._ram_probe = ram_probe or (lambda: float(psutil.virtual_memory().percent))
         self._vram_probe = vram_probe or _default_vram_probe
+        self._lock = threading.Lock()
         self._task_tokens: dict[str, int] = {}
 
     def get_task_tokens(self, task_id: str) -> int:
-        return self._task_tokens.get(task_id, 0)
+        with self._lock:
+            return self._task_tokens.get(task_id, 0)
 
     def record_tokens(self, task_id: str, tokens: int) -> int:
-        total = self._task_tokens.get(task_id, 0) + max(0, int(tokens))
-        self._task_tokens[task_id] = total
-        return total
+        with self._lock:
+            if task_id not in self._task_tokens and len(self._task_tokens) > 1000:
+                oldest = next(iter(self._task_tokens))
+                del self._task_tokens[oldest]
+            total = self._task_tokens.get(task_id, 0) + max(0, int(tokens))
+            self._task_tokens[task_id] = total
+            return total
 
-    def check_resources(
+    def _validate_limits(
         self,
         *,
         task_id: str,
-        requested_tokens: int = 0,
-        worker_id: str = "governor",
+        requested_tokens: int,
+        worker_id: str,
+        reserve: bool,
     ) -> dict[str, Any]:
         ram_pct = round(self._ram_probe(), 1)
         vram_pct = round(self._vram_probe(), 1)
-        projected_tokens = self.get_task_tokens(task_id) + max(0, requested_tokens)
 
         if ram_pct > self.settings.max_ram_usage_percent:
             self.store.add_log(
@@ -202,7 +237,20 @@ class SwarmResourceGovernor:
                 "VRAM_PERCENT", vram_pct, self.settings.max_vram_usage_percent
             )
 
-        if projected_tokens > self.settings.per_task_token_budget:
+        with self._lock:
+            current = self._task_tokens.get(task_id, 0)
+            projected_tokens = current + max(0, int(requested_tokens))
+            if projected_tokens > self.settings.per_task_token_budget:
+                exceeded = True
+            else:
+                exceeded = False
+                if reserve:
+                    if task_id not in self._task_tokens and len(self._task_tokens) > 1000:
+                        oldest = next(iter(self._task_tokens))
+                        del self._task_tokens[oldest]
+                    self._task_tokens[task_id] = projected_tokens
+
+        if exceeded:
             self.store.add_log(
                 level="WARNING",
                 event_type="RESOURCE_GOVERNOR_THROTTLE",
@@ -229,7 +277,38 @@ class SwarmResourceGovernor:
             "task_tokens": projected_tokens,
         }
 
+    def check_resources(
+        self,
+        *,
+        task_id: str,
+        requested_tokens: int = 0,
+        worker_id: str = "governor",
+    ) -> dict[str, Any]:
+        return self._validate_limits(
+            task_id=task_id,
+            requested_tokens=requested_tokens,
+            worker_id=worker_id,
+            reserve=False,
+        )
+
+    def check_and_reserve_tokens(
+        self,
+        *,
+        task_id: str,
+        requested_tokens: int,
+        worker_id: str = "governor",
+    ) -> dict[str, Any]:
+        """Atomically verify hardware/token limits and reserve requested tokens."""
+        return self._validate_limits(
+            task_id=task_id,
+            requested_tokens=requested_tokens,
+            worker_id=worker_id,
+            reserve=True,
+        )
+
     def snapshot(self, credential_proxy: SecretCredentialProxy | None = None) -> dict[str, Any]:
+        with self._lock:
+            proxy_blocks = credential_proxy.blocked_count if credential_proxy else 0
         return {
             "max_concurrent_workers": self.settings.max_concurrent_workers,
             "max_ram_usage_percent": self.settings.max_ram_usage_percent,
@@ -237,5 +316,5 @@ class SwarmResourceGovernor:
             "max_vram_usage_percent": self.settings.max_vram_usage_percent,
             "current_vram_percent": round(self._vram_probe(), 1),
             "per_task_token_budget": self.settings.per_task_token_budget,
-            "credential_proxy_blocks": credential_proxy.blocked_count if credential_proxy else 0,
+            "credential_proxy_blocks": proxy_blocks,
         }

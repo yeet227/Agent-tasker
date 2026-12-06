@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import platform
 import re
 import shutil
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import psutil
@@ -18,6 +23,7 @@ from agent_tasker.config import Settings
 from agent_tasker.database import SQLiteStateStore
 
 _BUILD_RE = re.compile(r"(?:\d+\.\d+\.)?(\d{4,6})")
+_ENV_LOCK = threading.Lock()
 
 MODEL_CATALOG: list[dict[str, Any]] = [
     {
@@ -297,37 +303,55 @@ def detect_windows_os_info(
 
 
 def update_env_file(env_path: Path | str, updates: dict[str, str]) -> Path:
-    """Safely update or append key=value entries in .env without losing comments or unrelated keys."""
+    """Thread-safe, BOM-safe atomic update/append of key=value entries in .env."""
     path = Path(env_path)
-    if not path.exists():
-        example = path.parent / ".env.example"
-        if example.exists():
-            path.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cleaned_updates = {
+        str(k).strip(): str(v).replace("\r", "").replace("\n", "")
+        for k, v in updates.items()
+        if str(k).strip()
+    }
+
+    with _ENV_LOCK:
+        if not path.exists():
+            example = path.parent / ".env.example"
+            if example.exists():
+                initial = example.read_text(encoding="utf-8-sig")
+            else:
+                initial = ""
         else:
-            path.write_text("", encoding="utf-8")
+            initial = path.read_text(encoding="utf-8-sig")
 
-    lines = path.read_text(encoding="utf-8").splitlines()
-    remaining = dict(updates)
-    new_lines: list[str] = []
+        lines = initial.splitlines()
+        remaining = dict(cleaned_updates)
+        new_lines: list[str] = []
 
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in line:
-            key = line.split("=", 1)[0].strip()
-            if key in remaining:
-                new_lines.append(f"{key}={remaining.pop(key)}")
-                continue
-        new_lines.append(line)
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in line:
+                key = line.split("=", 1)[0].strip()
+                if key in remaining:
+                    new_lines.append(f"{key}={remaining.pop(key)}")
+                    continue
+            new_lines.append(line)
 
-    for key, val in remaining.items():
-        new_lines.append(f"{key}={val}")
+        for key, val in remaining.items():
+            new_lines.append(f"{key}={val}")
 
-    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        payload = "\n".join(new_lines) + "\n"
+        tmp_path = path.with_name(f".{path.name}.tmp.{uuid4().hex[:8]}")
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
     return path
 
 
 def _default_gpu_and_vram() -> tuple[str, float]:
-    """Detect primary GPU name and total VRAM in GB on Windows 10/11 or Linux."""
+    """Detect primary/highest-VRAM GPU name and total VRAM in GB on Windows 10/11 or Linux."""
     if shutil.which("nvidia-smi"):
         try:
             proc = subprocess.run(
@@ -342,22 +366,44 @@ def _default_gpu_and_vram() -> tuple[str, float]:
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                line = proc.stdout.strip().splitlines()[0]
-                name_s, total_mb_s = [p.strip() for p in line.split(",")[:2]]
-                return name_s, round(float(total_mb_s) / 1024.0, 2)
+                best_name = ""
+                best_vram = 0.0
+                for raw_line in proc.stdout.strip().splitlines():
+                    if "," not in raw_line:
+                        continue
+                    name_s, total_mb_s = [p.strip() for p in raw_line.split(",")[:2]]
+                    vram_gb = round(float(total_mb_s) / 1024.0, 2)
+                    if vram_gb >= best_vram:
+                        best_vram = vram_gb
+                        best_name = name_s
+                if best_name:
+                    return best_name, best_vram
         except Exception:
             pass
 
     if platform.system() == "Windows" and shutil.which("powershell"):
-        # Query 64-bit HardwareInformation.qwMemorySize registry (avoids 32-bit 4GB AdapterRAM cap on Win10/11)
+        # Query 64-bit HardwareInformation.qwMemorySize registry (handles QWORD and REG_BINARY byte arrays)
         ps_script = (
             "$maxVram = 0; $gpuName = 'Integrated / Unknown GPU'; "
             "$reg = Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue; "
             "foreach ($r in $reg) { "
-            "  $bytes = 0; "
-            "  if ($r.'HardwareInformation.qwMemorySize') { $bytes = [double]$r.'HardwareInformation.qwMemorySize' } "
-            "  elseif ($r.'HardwareInformation.MemorySize') { $bytes = [double]$r.'HardwareInformation.MemorySize' } "
-            "  if ($bytes -gt $maxVram) { $maxVram = $bytes; if ($r.DriverDesc) { $gpuName = $r.DriverDesc } } "
+            "  try { "
+            "    $bytes = 0; "
+            "    $qw = $r.'HardwareInformation.qwMemorySize'; "
+            "    $dw = $r.'HardwareInformation.MemorySize'; "
+            "    if ($null -ne $qw) { "
+            "      if ($qw -is [byte[]]) { "
+            "        if ($qw.Length -ge 8) { $bytes = [double][System.BitConverter]::ToUInt64($qw, 0) } "
+            "        elseif ($qw.Length -ge 4) { $bytes = [double][System.BitConverter]::ToUInt32($qw, 0) } "
+            "      } else { $bytes = [double]$qw } "
+            "    } elseif ($null -ne $dw) { "
+            "      if ($dw -is [byte[]]) { "
+            "        if ($dw.Length -ge 8) { $bytes = [double][System.BitConverter]::ToUInt64($dw, 0) } "
+            "        elseif ($dw.Length -ge 4) { $bytes = [double][System.BitConverter]::ToUInt32($dw, 0) } "
+            "      } else { $bytes = [double]$dw } "
+            "    } "
+            "    if ($bytes -gt $maxVram) { $maxVram = $bytes; if ($r.DriverDesc) { $gpuName = $r.DriverDesc } } "
+            "  } catch {} "
             "}; "
             "if ($maxVram -eq 0) { "
             "  $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Sort-Object AdapterRAM -Descending | Select-Object -First 1; "
@@ -438,8 +484,30 @@ class LocalModelManager:
         self._cpu_cores_probe = cpu_cores_probe
         self._is_laptop_probe = is_laptop_probe
         self._http_client = http_client
+        self._hw_lock = threading.Lock()
+        self._hw_cache: dict[str, Any] | None = None
+        self._hw_cache_ts: float = 0.0
 
-    def detect_hardware_profile(self) -> dict[str, Any]:
+    def _has_custom_probes(self) -> bool:
+        return any(
+            probe is not None
+            for probe in (
+                self._ram_gb_probe,
+                self._vram_gb_probe,
+                self._gpu_name_probe,
+                self._disk_free_gb_probe,
+                self._cpu_cores_probe,
+                self._is_laptop_probe,
+            )
+        )
+
+    def detect_hardware_profile(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        use_cache = not self._has_custom_probes() and not force_refresh
+        if use_cache:
+            with self._hw_lock:
+                if self._hw_cache is not None and (time.monotonic() - self._hw_cache_ts) < 60.0:
+                    return dict(self._hw_cache)
+
         ram_gb = (
             round(self._ram_gb_probe(), 2)
             if self._ram_gb_probe
@@ -475,6 +543,10 @@ class LocalModelManager:
             "os_info": os_info,
         }
         hw["recommended_tier"] = self.recommend_tier(hw)
+        if not self._has_custom_probes():
+            with self._hw_lock:
+                self._hw_cache = dict(hw)
+                self._hw_cache_ts = time.monotonic()
         return hw
 
     @staticmethod
@@ -694,38 +766,57 @@ class LocalModelManager:
             client = httpx.AsyncClient(timeout=600.0)
             close_client = True
 
+        http_err = ""
         try:
             resp = await client.post(
                 f"{base_url}/api/pull",
                 json={"name": model_name, "stream": False},
             )
             if resp.status_code == 200:
-                if self.store is not None:
-                    self.store.add_log(
-                        level="INFO",
-                        event_type="MODEL_PULL_COMPLETED",
-                        message=f"Successfully installed local AI model '{model_name}'",
-                        worker_id="model-manager",
-                        metadata={"model": model_name},
-                    )
-                return {
-                    "model": model_name,
-                    "status": "INSTALLED",
-                    "method": "ollama_http_api",
-                    "message": f"Model '{model_name}' installed cleanly.",
-                }
+                stream_error: str | None = None
+                body_text = (resp.text or "").strip()
+                if body_text:
+                    for raw_line in body_text.splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                            if isinstance(parsed, dict) and parsed.get("error"):
+                                stream_error = str(parsed["error"])
+                                break
+                        except ValueError:
+                            continue
+                if stream_error:
+                    http_err = stream_error
+                else:
+                    if self.store is not None:
+                        self.store.add_log(
+                            level="INFO",
+                            event_type="MODEL_PULL_COMPLETED",
+                            message=f"Successfully installed local AI model '{model_name}'",
+                            worker_id="model-manager",
+                            metadata={"model": model_name},
+                        )
+                    return {
+                        "model": model_name,
+                        "status": "INSTALLED",
+                        "method": "ollama_http_api",
+                        "message": f"Model '{model_name}' installed cleanly.",
+                    }
+            else:
+                http_err = f"HTTP {resp.status_code}"
         except Exception as exc:
             http_err = str(exc)
-        else:
-            http_err = f"HTTP {resp.status_code}"
         finally:
             if close_client:
                 await client.aclose()
 
-        # Fallback to ollama CLI if HTTP endpoint wasn't used or failed while binary exists
+        # Fallback to ollama CLI if HTTP endpoint failed/errored while binary exists
         binary = self.find_ollama_binary()
         if binary:
-            proc = subprocess.run(
+            proc = await asyncio.to_thread(
+                subprocess.run,
                 [binary, "pull", model_name],
                 capture_output=True,
                 text=True,
@@ -773,10 +864,13 @@ class LocalModelManager:
         update_env: bool = True,
         env_path: Path | str = ".env",
     ) -> dict[str, Any]:
-        self.settings.ollama_model = primary_model
-        if fast_model:
-            self.settings.ollama_fast_model = fast_model
-        if model_tier and model_tier in HARDWARE_TIERS or model_tier == "auto":
+        clean_primary = (primary_model or "").strip()
+        if not clean_primary:
+            raise ValueError("primary_model cannot be empty")
+        self.settings.ollama_model = clean_primary
+        if fast_model is not None and fast_model.strip():
+            self.settings.ollama_fast_model = fast_model.strip()
+        if model_tier and (model_tier in HARDWARE_TIERS or model_tier == "auto"):
             self.settings.model_tier = model_tier  # type: ignore[assignment]
         if recommended_workers is not None:
             self.settings.max_concurrent_workers = max(1, min(32, int(recommended_workers)))
@@ -828,20 +922,53 @@ class LocalModelManager:
                 res = await self.pull_model(model_name, dry_run=dry_run)
                 results.append(res)
 
-        env_state = self.set_active_models(
-            primary_model=plan["primary_model"],
-            fast_model=plan["fast_model"],
-            model_tier=plan["resolved_tier"],
-            recommended_workers=plan["recommended_workers"],
-            update_env=update_env and not dry_run,
-            env_path=env_path,
-        )
+        if dry_run:
+            return {
+                "hardware": hw,
+                "plan": plan,
+                "ollama_running": ollama["running"],
+                "results": results,
+                "active_primary_model": plan["primary_model"],
+                "active_fast_model": plan["fast_model"],
+                "env_updated": False,
+            }
+
+        ready_models = [
+            r["model"] for r in results if r.get("status") in {"INSTALLED", "ALREADY_INSTALLED"}
+        ]
+        if ready_models:
+            chosen_primary = (
+                plan["primary_model"]
+                if plan["primary_model"] in ready_models
+                else ready_models[0]
+            )
+            chosen_fast = (
+                plan["fast_model"]
+                if plan["fast_model"] in ready_models
+                else next((m for m in ready_models if m != chosen_primary), chosen_primary)
+            )
+            env_state = self.set_active_models(
+                primary_model=chosen_primary,
+                fast_model=chosen_fast,
+                model_tier=plan["resolved_tier"],
+                recommended_workers=plan["recommended_workers"],
+                update_env=update_env,
+                env_path=env_path,
+            )
+            active_primary = env_state["active_primary_model"]
+            active_fast = env_state["active_fast_model"]
+            env_updated = env_state["env_updated"]
+        else:
+            active_primary = self.settings.ollama_model
+            active_fast = self.settings.ollama_fast_model
+            env_updated = False
+
         return {
             "hardware": hw,
             "plan": plan,
             "ollama_running": ollama["running"],
             "results": results,
-            "active_primary_model": env_state["active_primary_model"],
-            "active_fast_model": env_state["active_fast_model"],
-            "env_updated": env_state["env_updated"],
+            "active_primary_model": active_primary,
+            "active_fast_model": active_fast,
+            "env_updated": env_updated,
         }

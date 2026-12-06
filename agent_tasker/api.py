@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +16,8 @@ from pydantic import BaseModel, Field
 
 from agent_tasker.agents.supervisor import SupervisorOrchestrator
 from agent_tasker.config import Settings, get_settings
+from agent_tasker.guardrails.ethics import EthicalBoundaryViolation
+from agent_tasker.guardrails.governor import CredentialAccessViolation
 from agent_tasker.tools.mcp_registry import ToolExecutionContext
 from agent_tasker.watchers.inbox_watcher import InboxFolderWatcher
 from agent_tasker.watchers.scheduler import BackgroundSchedulerDaemon
@@ -111,7 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             level="INFO",
             event_type="SYSTEM_BOOT",
             message=(
-                f"Agent-Tasker v2 initialized (OS profile={cfg.target_os_profile}, "
+                f"Agent-Tasker v2.1 initialized (OS profile={cfg.target_os_profile}, "
                 f"rate_limit=1req/{cfg.per_domain_rate_limit_seconds}s, "
                 f"hitl_mode={cfg.hitl_execution_mode}, daemons={cfg.enable_background_daemons})"
             ),
@@ -122,10 +125,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await scheduler.stop()
+            for task in list(background_tasks):
+                task.cancel()
+            if background_tasks:
+                await asyncio.gather(*background_tasks, return_exceptions=True)
 
     app = FastAPI(
-        title="Agent-Tasker v2 (Windows 10/11 Local Multi-Agent Assistant)",
-        version="2.0.0",
+        title="Agent-Tasker v2.1 (Windows 10/11 Local Multi-Agent Assistant)",
+        version="2.1.0",
         lifespan=lifespan,
     )
     app.state.orchestrator = orchestrator
@@ -135,7 +142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -147,7 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pending_hitl = len(orchestrator.store.list_hitl_requests(status="PENDING_APPROVAL"))
         hw = orchestrator.model_manager.detect_hardware_profile()
         return {
-            "version": "2.0.0",
+            "version": "2.1.0",
             "llm": orchestrator.llm.active_provider_info(),
             "os_info": hw["os_info"],
             "hardware": hw,
@@ -170,10 +177,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def submit_task(payload: CreateTaskRequest) -> dict[str, Any]:
         if payload.wait_for_completion:
             return await orchestrator.run_task(payload.goal)
-        bg = asyncio.create_task(orchestrator.run_task(payload.goal))
+        task_id = str(uuid4())
+        bg = asyncio.create_task(orchestrator.run_task(payload.goal, task_id=task_id))
         background_tasks.add(bg)
-        bg.add_done_callback(background_tasks.discard)
-        return {"status": "SUBMITTED", "goal": payload.goal}
+
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            background_tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                orchestrator.store.add_log(
+                    level="ERROR",
+                    event_type="BACKGROUND_TASK_ERROR",
+                    message=f"Background task {task_id} failed: {t.exception()}",
+                    task_id=task_id,
+                    worker_id="supervisor",
+                )
+
+        bg.add_done_callback(_on_done)
+        return {"id": task_id, "task_id": task_id, "status": "SUBMITTED", "goal": payload.goal}
 
     @app.get("/api/tasks")
     async def list_tasks() -> list[dict[str, Any]]:
@@ -207,12 +227,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/link-graphs/crawl")
     async def crawl_link_graph(payload: CrawlGraphRequest) -> dict[str, Any]:
-        outcome = await orchestrator.registry.call_tool(
-            "map_domain_links",
-            {"url": payload.url, "max_pages": payload.max_pages},
-            context=ToolExecutionContext(task_id="manual-crawl", worker_id="worker-link_mapper-ui"),
-        )
-        return outcome["result"]
+        try:
+            outcome = await orchestrator.registry.call_tool(
+                "map_domain_links",
+                {"url": payload.url, "max_pages": payload.max_pages},
+                context=ToolExecutionContext(
+                    task_id="manual-crawl", worker_id="worker-link_mapper-ui"
+                ),
+            )
+            return outcome["result"]
+        except (EthicalBoundaryViolation, CredentialAccessViolation) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/system-inspector")
     async def inspect_system() -> dict[str, Any]:
@@ -229,13 +256,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "stage_file_modification",
         }:
             raise HTTPException(status_code=400, detail="Invalid mutation stager tool")
-        return await orchestrator.registry.call_tool(
-            payload.tool_name,
-            payload.arguments,
-            context=ToolExecutionContext(
-                task_id="system-inspector-ui", worker_id="worker-system_inspector-ui"
-            ),
-        )
+        try:
+            return await orchestrator.registry.call_tool(
+                payload.tool_name,
+                payload.arguments,
+                context=ToolExecutionContext(
+                    task_id="system-inspector-ui", worker_id="worker-system_inspector-ui"
+                ),
+            )
+        except (EthicalBoundaryViolation, CredentialAccessViolation) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/hitl")
     async def list_hitl(status: str | None = None) -> list[dict[str, Any]]:
@@ -247,6 +279,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return orchestrator.hitl.approve_request(approval_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/hitl/{approval_id}/reject")
     async def reject_hitl(approval_id: str, payload: RejectHITLRequest) -> dict[str, Any]:
@@ -357,6 +393,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return await scheduler.run_job_now(job_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/watchers/jobs/{job_id}/toggle")
     async def toggle_scheduled_job(job_id: str, enabled: bool = True) -> dict[str, Any]:
@@ -371,13 +409,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/watchers/inbox/drop")
     async def drop_inbox_file(payload: DropInboxFileRequest) -> dict[str, Any]:
-        dropped_path = inbox_watcher.drop_sample_file(payload.filename, payload.content)
-        processed = inbox_watcher.scan_and_process_once() if payload.auto_scan else []
+        try:
+            dropped_path = inbox_watcher.drop_sample_file(payload.filename, payload.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        processed = (
+            await asyncio.to_thread(inbox_watcher.scan_and_process_once)
+            if payload.auto_scan
+            else []
+        )
         return {"dropped_path": str(dropped_path), "processed": processed}
 
     @app.post("/api/watchers/inbox/scan")
     async def scan_inbox_now() -> dict[str, Any]:
-        processed = inbox_watcher.scan_and_process_once()
+        processed = await asyncio.to_thread(inbox_watcher.scan_and_process_once)
         return {"processed_count": len(processed), "processed": processed}
 
     # ---- Multi-Size Local AI Models & Hardware Provisioning ----
@@ -418,11 +463,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/models/select")
     async def select_active_models(payload: SelectModelRequest) -> dict[str, Any]:
-        return orchestrator.model_manager.set_active_models(
-            primary_model=payload.primary_model,
-            fast_model=payload.fast_model,
-            update_env=payload.update_env,
-        )
+        try:
+            return orchestrator.model_manager.set_active_models(
+                primary_model=payload.primary_model,
+                fast_model=payload.fast_model,
+                update_env=payload.update_env,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---- MCP Discovery & Invocation ----
 
@@ -436,24 +484,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return await orchestrator.registry.call_tool(payload.name, payload.arguments)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (EthicalBoundaryViolation, CredentialAccessViolation) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Serve built React + Tailwind UI if present
     frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
-    if frontend_dist.exists():
+    index_html = frontend_dist / "index.html"
+    if index_html.exists():
+        dist_root = frontend_dist.resolve()
         assets_dir = frontend_dist / "assets"
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str) -> FileResponse:
-            candidate = frontend_dist / full_path
-            if full_path and candidate.exists() and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(frontend_dist / "index.html"))
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            clean_rel = full_path.lstrip("/")
+            if clean_rel:
+                candidate = (dist_root / clean_rel).resolve()
+                if not candidate.is_relative_to(dist_root):
+                    raise HTTPException(status_code=403, detail="Invalid asset path")
+                if candidate.exists() and candidate.is_file():
+                    return FileResponse(str(candidate))
+            return FileResponse(str(index_html))
 
     return app
 
 
-app = create_app()
+_DEFAULT_APP: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _DEFAULT_APP
+    if name == "app":
+        if _DEFAULT_APP is None:
+            _DEFAULT_APP = create_app()
+        return _DEFAULT_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

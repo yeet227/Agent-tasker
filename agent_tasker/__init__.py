@@ -1,3 +1,3 @@
-"""Agent-Tasker: Local-first Windows 11 multi-agent personal assistant."""
+"""Agent-Tasker: Local-first Windows 10 & 11 multi-agent personal assistant."""
 
-__version__ = "1.0.0"
+__version__ = "2.1.0"

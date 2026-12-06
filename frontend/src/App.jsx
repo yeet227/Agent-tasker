@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -47,6 +47,21 @@ const STATUS_CHIP = {
   PENDING: "bg-slate-700/40 text-slate-300 border-slate-600",
 };
 
+async function apiJson(url, options = {}) {
+  const res = await fetch(url, options);
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const detail = (data && (data.detail || data.message)) || `HTTP ${res.status} (${url})`;
+    throw new Error(detail);
+  }
+  return data;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState("workers");
   const [goalInput, setGoalInput] = useState("");
@@ -72,8 +87,11 @@ export default function App() {
   const [crawling, setCrawling] = useState(false);
   const [busyHitlId, setBusyHitlId] = useState(null);
   const [banner, setBanner] = useState(null);
+  const isPollingRef = useRef(false);
 
   const fetchAll = useCallback(async () => {
+    if (isPollingRef.current) return;
+    isPollingRef.current = true;
     try {
       const [sRes, tRes, wRes, lRes, gRes, hRes, rRes, mRes, pRes, vRes, jRes, iRes, mcRes] =
         await Promise.all([
@@ -109,14 +127,18 @@ export default function App() {
       if (mcRes.ok) setModelCatalog(await mcRes.json());
     } catch {
       // ignore transient polling failure
+    } finally {
+      isPollingRef.current = false;
     }
   }, []);
 
   const fetchSystemInspector = useCallback(async () => {
     setInspectorLoading(true);
     try {
-      const res = await fetch("/api/system-inspector");
-      if (res.ok) setSystemData(await res.json());
+      const data = await apiJson("/api/system-inspector");
+      setSystemData(data);
+    } catch (err) {
+      setBanner({ type: "error", text: `System inspection failed: ${err.message}` });
     } finally {
       setInspectorLoading(false);
     }
@@ -125,7 +147,7 @@ export default function App() {
   useEffect(() => {
     fetchAll();
     fetchSystemInspector();
-    const timer = setInterval(fetchAll, 2500);
+    const timer = setInterval(fetchAll, 4000);
     return () => clearInterval(timer);
   }, [fetchAll, fetchSystemInspector]);
 
@@ -135,16 +157,20 @@ export default function App() {
     setSubmitting(true);
     setBanner(null);
     try {
-      const res = await fetch("/api/tasks", {
+      const data = await apiJson("/api/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ goal: goalInput.trim(), wait_for_completion: true }),
       });
-      const data = await res.json();
       if (data.status === "BLOCKED") {
         setBanner({
           type: "error",
           text: `Blocked by Guardrail: ${data.summary?.reason || "Prohibited action"}`,
+        });
+      } else if (data.status === "FAILED") {
+        setBanner({
+          type: "error",
+          text: `Task Failed: ${data.summary?.reason || "Execution error"}`,
         });
       } else if (data.status === "WAITING_APPROVAL") {
         setBanner({
@@ -161,6 +187,8 @@ export default function App() {
       }
       setGoalInput("");
       await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Task submission failed: ${err.message}` });
     } finally {
       setSubmitting(false);
     }
@@ -169,8 +197,21 @@ export default function App() {
   const handleApproveHitl = async (id) => {
     setBusyHitlId(id);
     try {
-      await fetch(`/api/hitl/${id}/approve`, { method: "POST" });
+      const res = await apiJson(`/api/hitl/${id}/approve`, { method: "POST" });
+      if (res.status === "FAILED") {
+        setBanner({
+          type: "error",
+          text: `Approved mutation failed: ${res.execution_output || "Execution error"}`,
+        });
+      } else {
+        setBanner({
+          type: "success",
+          text: `Approved & executed [${id.slice(0, 8)}] with Pre-Flight Restore Point.`,
+        });
+      }
       await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `HITL approval failed: ${err.message}` });
     } finally {
       setBusyHitlId(null);
     }
@@ -179,12 +220,15 @@ export default function App() {
   const handleRejectHitl = async (id) => {
     setBusyHitlId(id);
     try {
-      await fetch(`/api/hitl/${id}/reject`, {
+      await apiJson(`/api/hitl/${id}/reject`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: "Rejected by user from Web UI" }),
       });
+      setBanner({ type: "warning", text: `Rejected HITL mutation [${id.slice(0, 8)}].` });
       await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `HITL rejection failed: ${err.message}` });
     } finally {
       setBusyHitlId(null);
     }
@@ -193,104 +237,145 @@ export default function App() {
   const handleRollbackHitl = async (id) => {
     setBusyHitlId(id);
     try {
-      await fetch(`/api/hitl/${id}/rollback`, { method: "POST" });
-      setBanner({
-        type: "warning",
-        text: "Executed one-click rollback via Pre-Flight Restore Point.",
-      });
+      const rp = await apiJson(`/api/hitl/${id}/rollback`, { method: "POST" });
+      if (rp.status === "FAILED") {
+        setBanner({
+          type: "error",
+          text: `Rollback failed: ${rp.rollback_output || "Restore point rollback error"}`,
+        });
+      } else {
+        setBanner({
+          type: "warning",
+          text: "Executed one-click rollback via Pre-Flight Restore Point.",
+        });
+      }
       await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Rollback failed: ${err.message}` });
     } finally {
       setBusyHitlId(null);
     }
   };
 
   const handleStageMutation = async (toolName, args) => {
-    await fetch("/api/system-inspector/stage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tool_name: toolName, arguments: args }),
-    });
-    await fetchAll();
-    setActiveTab("hitl");
-    setBanner({
-      type: "warning",
-      text: "Mutation staged in HITL Approval Queue with Verifier integrity check.",
-    });
+    try {
+      await apiJson("/api/system-inspector/stage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool_name: toolName, arguments: args }),
+      });
+      await fetchAll();
+      setActiveTab("hitl");
+      setBanner({
+        type: "warning",
+        text: "Mutation staged in HITL Approval Queue with Verifier integrity check.",
+      });
+    } catch (err) {
+      setBanner({ type: "error", text: `Staging mutation failed: ${err.message}` });
+    }
   };
 
   const handleCrawl = async (url) => {
     setCrawling(true);
     try {
-      await fetch("/api/link-graphs/crawl", {
+      await apiJson("/api/link-graphs/crawl", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url, max_pages: 3 }),
       });
+      setBanner({ type: "success", text: `Crawled link topology for ${url}.` });
       await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Crawl failed: ${err.message}` });
     } finally {
       setCrawling(false);
     }
   };
 
   const handleSearchMemory = async (query) => {
-    const res = await fetch(`/api/memory/search?q=${encodeURIComponent(query)}&top_k=8`);
-    if (res.ok) {
-      const data = await res.json();
+    try {
+      const data = await apiJson(
+        `/api/memory/search?q=${encodeURIComponent(query)}&top_k=8`
+      );
       setKgSearchResults(data.results || []);
       setKgOverview(data.overview);
+    } catch (err) {
+      setBanner({ type: "error", text: `Knowledge Graph search failed: ${err.message}` });
     }
   };
 
   const handleUpdateGovernor = async (payload) => {
-    await fetch("/api/governor", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    setBanner({ type: "success", text: "Updated Swarm Resource Governor caps." });
-    await fetchAll();
+    try {
+      await apiJson("/api/governor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      setBanner({ type: "success", text: "Updated Swarm Resource Governor caps." });
+      await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Failed to update governor caps: ${err.message}` });
+    }
   };
 
   const handleRunJob = async (jobId) => {
     setBanner({ type: "warning", text: "Executing scheduled daemon job..." });
-    await fetch(`/api/watchers/jobs/${jobId}/run`, { method: "POST" });
-    setBanner({ type: "success", text: "Scheduled job finished and persisted." });
-    await fetchAll();
+    try {
+      await apiJson(`/api/watchers/jobs/${jobId}/run`, { method: "POST" });
+      setBanner({ type: "success", text: "Scheduled job finished and persisted." });
+      await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Scheduled job failed: ${err.message}` });
+    }
   };
 
   const handleToggleJob = async (jobId, enabled) => {
-    await fetch(`/api/watchers/jobs/${jobId}/toggle?enabled=${enabled}`, { method: "POST" });
-    await fetchAll();
+    try {
+      await apiJson(`/api/watchers/jobs/${jobId}/toggle?enabled=${enabled}`, {
+        method: "POST",
+      });
+      await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Failed to toggle job: ${err.message}` });
+    }
   };
 
   const handleDropInboxSample = async (filename, content) => {
-    await fetch("/api/watchers/inbox/drop", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filename, content, auto_scan: true }),
-    });
-    setBanner({
-      type: "success",
-      text: `Dropped '${filename}' -> summarized, hashed, organized, and indexed into Knowledge Graph.`,
-    });
-    await fetchAll();
+    try {
+      await apiJson("/api/watchers/inbox/drop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename, content, auto_scan: true }),
+      });
+      setBanner({
+        type: "success",
+        text: `Dropped '${filename}' -> summarized, hashed, organized, and indexed into Knowledge Graph.`,
+      });
+      await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Inbox drop failed: ${err.message}` });
+    }
   };
 
   const handleScanInbox = async () => {
-    await fetch("/api/watchers/inbox/scan", { method: "POST" });
-    await fetchAll();
+    try {
+      const data = await apiJson("/api/watchers/inbox/scan", { method: "POST" });
+      setBanner({
+        type: "success",
+        text: `Scanned inbox/: processed ${data.processed_count ?? 0} file(s).`,
+      });
+      await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Inbox scan failed: ${err.message}` });
+    }
   };
 
   const handlePreviewPlan = async (tier, mode) => {
     setBusyModel("__preview__");
     try {
-      const res = await fetch(
+      const data = await apiJson(
         `/api/models/plan?tier=${encodeURIComponent(tier)}&mode=${encodeURIComponent(mode)}`
       );
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} loading model install plan`);
-      }
-      const data = await res.json();
       setPreviewPlan(data.plan);
       const models = (data.plan?.models_to_install || []).join(", ");
       setBanner({
@@ -310,23 +395,29 @@ export default function App() {
   const handleAutoInstallModels = async (tier, mode, dryRun) => {
     setBusyModel("__pack__");
     try {
-      const res = await fetch("/api/models/auto-install", {
+      const data = await apiJson("/api/models/auto-install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ tier, mode, dry_run: dryRun, update_env: !dryRun }),
       });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} provisioning model pack`);
-      }
-      const data = await res.json();
       setPreviewPlan(data.plan);
       const models = (data.plan?.models_to_install || []).join(", ");
-      setBanner({
-        type: dryRun ? "warning" : "success",
-        text: dryRun
-          ? `Dry-Run Plan (${data.plan?.resolved_tier}): ${models} (~${data.plan?.total_download_gb} GB)`
-          : `Model Pack Provisioned (${data.plan?.resolved_tier}): Primary=${data.active_primary_model}, Fast=${data.active_fast_model}`,
-      });
+      const installedCount = (data.results || []).filter(
+        (r) => r.status === "INSTALLED" || r.status === "ALREADY_INSTALLED"
+      ).length;
+      if (!dryRun && installedCount === 0) {
+        setBanner({
+          type: "warning",
+          text: `Could not install model pack (${data.plan?.resolved_tier}) — verify Ollama is running locally.`,
+        });
+      } else {
+        setBanner({
+          type: dryRun ? "warning" : "success",
+          text: dryRun
+            ? `Dry-Run Plan (${data.plan?.resolved_tier}): ${models} (~${data.plan?.total_download_gb} GB)`
+            : `Model Pack Provisioned (${data.plan?.resolved_tier}): Primary=${data.active_primary_model}, Fast=${data.active_fast_model}`,
+        });
+      }
       await fetchAll();
     } catch (err) {
       setBanner({
@@ -341,15 +432,11 @@ export default function App() {
   const handlePullModel = async (modelName) => {
     setBusyModel(modelName);
     try {
-      const res = await fetch("/api/models/pull", {
+      const data = await apiJson("/api/models/pull", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model_name: modelName, dry_run: false }),
       });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} pulling model ${modelName}`);
-      }
-      const data = await res.json();
       setBanner({
         type: data.status === "FAILED" ? "warning" : "success",
         text: data.message,
@@ -367,7 +454,7 @@ export default function App() {
 
   const handleSelectModels = async (primaryModel, fastModel) => {
     try {
-      const res = await fetch("/api/models/select", {
+      const data = await apiJson("/api/models/select", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -376,10 +463,6 @@ export default function App() {
           update_env: true,
         }),
       });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} updating active models`);
-      }
-      const data = await res.json();
       setModelCatalog((prev) =>
         prev
           ? {
@@ -429,7 +512,10 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-base font-bold tracking-tight text-slate-100">
-                Agent-Tasker <span className="font-mono text-xs font-medium text-sky-400">v2.0</span>
+                Agent-Tasker{" "}
+                <span className="font-mono text-xs font-medium text-sky-400">
+                  {statusData?.version ? `v${statusData.version}` : "v2.1"}
+                </span>
               </h1>
               <p className="text-xs text-slate-400">
                 Windows 10 &amp; 11 Multi-Strategy Swarm · Multi-Size AI Models · Vector KG · Restore Points

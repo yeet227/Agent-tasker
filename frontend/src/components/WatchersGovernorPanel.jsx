@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Clock, FolderInput, Gauge, Play, Shield, UploadCloud } from "lucide-react";
 
 export default function WatchersGovernorPanel({
@@ -19,6 +19,19 @@ export default function WatchersGovernorPanel({
   const [sampleText, setSampleText] = useState(
     "[2026-12-05] INFO Starting pnputil driver audit\n[2026-12-05] WARN Intel Wi-Fi 6E AX211 driver 23.40.0.4 is outdated\n[2026-12-05] INFO Staged update via HITL queue"
   );
+
+  useEffect(() => {
+    if (!governor) return;
+    setMaxWorkers(governor.max_concurrent_workers ?? 4);
+    setMaxRam(governor.max_ram_usage_percent ?? 85);
+    setMaxVram(governor.max_vram_usage_percent ?? 85);
+    setTokenBudget(governor.per_task_token_budget ?? 16000);
+  }, [
+    governor?.max_concurrent_workers,
+    governor?.max_ram_usage_percent,
+    governor?.max_vram_usage_percent,
+    governor?.per_task_token_budget,
+  ]);
 
   const handleSaveGovernor = (e) => {
     e.preventDefault();
@@ -53,7 +66,7 @@ export default function WatchersGovernorPanel({
             <input
               type="number"
               min={1}
-              max={16}
+              max={32}
               value={maxWorkers}
               onChange={(e) => setMaxWorkers(e.target.value)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100"
@@ -90,6 +103,7 @@ export default function WatchersGovernorPanel({
             <input
               type="number"
               min={500}
+              max={500000}
               step={500}
               value={tokenBudget}
               onChange={(e) => setTokenBudget(e.target.value)}

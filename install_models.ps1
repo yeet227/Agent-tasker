@@ -20,6 +20,21 @@ try {
     # Ignore on platforms where SecurityProtocol is managed by OS
 }
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @Arguments
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Get-WindowsEditionInfo {
     $build = 0
     try {
@@ -87,21 +102,31 @@ function Get-HardwareProfile {
         # Ignore disk probe error
     }
 
-    # Prefer nvidia-smi for exact discrete GPU VRAM
+    # Prefer nvidia-smi for exact discrete GPU VRAM across all adapters
     $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
     if ($nvidiaSmi) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
             $nvOut = & $nvidiaSmi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
             if ($LASTEXITCODE -eq 0 -and $nvOut) {
-                $firstLine = ($nvOut | Select-Object -First 1).ToString()
-                $parts = $firstLine.Split(",")
-                if ($parts.Count -ge 2) {
-                    $gpuName = $parts[0].Trim()
-                    $vramGb = [math]::Round(([double]$parts[1].Trim() / 1024.0), 2)
+                foreach ($rawLine in $nvOut) {
+                    $lineStr = $rawLine.ToString().Trim()
+                    if (-not $lineStr) { continue }
+                    $parts = $lineStr.Split(",")
+                    if ($parts.Count -ge 2) {
+                        $candGb = [math]::Round(([double]$parts[1].Trim() / 1024.0), 2)
+                        if ($candGb -ge $vramGb) {
+                            $vramGb = $candGb
+                            $gpuName = $parts[0].Trim()
+                        }
+                    }
                 }
             }
         } catch {
             # Fallback to registry/CIM below
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
     }
 
@@ -109,18 +134,34 @@ function Get-HardwareProfile {
         try {
             $regItems = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*" -ErrorAction SilentlyContinue
             foreach ($r in $regItems) {
-                $bytes = 0.0
-                if ($r."HardwareInformation.qwMemorySize") {
-                    $bytes = [double]$r."HardwareInformation.qwMemorySize"
-                } elseif ($r."HardwareInformation.MemorySize") {
-                    $bytes = [double]$r."HardwareInformation.MemorySize"
-                }
-                $gb = [math]::Round(($bytes / 1GB), 2)
-                if ($gb -gt $vramGb) {
-                    $vramGb = $gb
-                    if ($r.DriverDesc) {
-                        $gpuName = $r.DriverDesc.ToString()
+                try {
+                    $bytes = 0.0
+                    $rawVal = $null
+                    if ($null -ne $r."HardwareInformation.qwMemorySize") {
+                        $rawVal = $r."HardwareInformation.qwMemorySize"
+                    } elseif ($null -ne $r."HardwareInformation.MemorySize") {
+                        $rawVal = $r."HardwareInformation.MemorySize"
                     }
+                    if ($null -ne $rawVal) {
+                        if ($rawVal -is [byte[]]) {
+                            if ($rawVal.Length -ge 8) {
+                                $bytes = [double][System.BitConverter]::ToUInt64($rawVal, 0)
+                            } elseif ($rawVal.Length -ge 4) {
+                                $bytes = [double][System.BitConverter]::ToUInt32($rawVal, 0)
+                            }
+                        } else {
+                            $bytes = [double]$rawVal
+                        }
+                    }
+                    $gb = [math]::Round(($bytes / 1GB), 2)
+                    if ($gb -gt $vramGb) {
+                        $vramGb = $gb
+                        if ($r.DriverDesc) {
+                            $gpuName = $r.DriverDesc.ToString()
+                        }
+                    }
+                } catch {
+                    continue
                 }
             }
         } catch {
@@ -157,10 +198,10 @@ function Resolve-OllamaExecutable {
     if ($cmd -and $cmd.Source) {
         return $cmd.Source
     }
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"),
-        "C:\Program Files\Ollama\ollama.exe"
-    )
+    $candidates = @("C:\Program Files\Ollama\ollama.exe")
+    if ($env:LOCALAPPDATA) {
+        $candidates = @((Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe")) + $candidates
+    }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path $c)) {
             return $c
@@ -189,8 +230,8 @@ function Install-OllamaIfNeeded {
     $winget = Get-Command "winget" -ErrorAction SilentlyContinue
     if ($winget) {
         Write-Host "Attempting install via winget (Ollama.Ollama)..." -ForegroundColor Gray
-        & $winget.Source install --id Ollama.Ollama -e --silent --accept-package-agreements --accept-source-agreements
-        if ($LASTEXITCODE -eq 0) {
+        $wCode = Invoke-NativeCommand -FilePath $winget.Source -Arguments @("install", "--id", "Ollama.Ollama", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements")
+        if ($wCode -eq 0 -or (Resolve-OllamaExecutable)) {
             $installed = $true
         }
     }
@@ -199,20 +240,29 @@ function Install-OllamaIfNeeded {
         $choco = Get-Command "choco" -ErrorAction SilentlyContinue
         if ($choco) {
             Write-Host "Attempting install via Chocolatey (ollama)..." -ForegroundColor Gray
-            & $choco.Source install ollama -y
-            if ($LASTEXITCODE -eq 0) {
+            $cCode = Invoke-NativeCommand -FilePath $choco.Source -Arguments @("install", "ollama", "-y")
+            if ($cCode -eq 0 -or (Resolve-OllamaExecutable)) {
                 $installed = $true
             }
         }
     }
 
     if (-not $installed) {
-        $setupPath = Join-Path $env:TEMP "OllamaSetup.exe"
+        $tempDir = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+        $setupPath = Join-Path $tempDir "OllamaSetup.exe"
         Write-Host "Downloading official OllamaSetup.exe (works on Windows 10 & 11)..." -ForegroundColor Gray
-        Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath -UseBasicParsing
-        $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
-        if ($proc.ExitCode -eq 0) {
-            $installed = $true
+        try {
+            Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath -UseBasicParsing
+            $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
+            if ($proc.ExitCode -eq 0 -or (Resolve-OllamaExecutable)) {
+                $installed = $true
+            }
+        } catch {
+            Write-Host ("[WARN] Failed to download/install OllamaSetup.exe: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        } finally {
+            if (Test-Path $setupPath) {
+                Remove-Item -Path $setupPath -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
@@ -298,6 +348,8 @@ function Get-RecommendedModelsFallback {
     return $models
 }
 
+Push-Location $PSScriptRoot
+try {
 $osInfo = Get-WindowsEditionInfo
 $hw = Get-HardwareProfile
 $formFactor = "Desktop"
@@ -315,7 +367,10 @@ if (Test-Path $venvPython) {
     if ($DryRun) {
         $cliArgs += "--dry-run"
     }
-    & $venvPython @cliArgs
+    $cliExit = Invoke-NativeCommand -FilePath $venvPython -Arguments $cliArgs
+    if ($cliExit -ne 0) {
+        Write-Host ("[WARN] Python model provisioner exited with code {0}." -f $cliExit) -ForegroundColor Yellow
+    }
 } else {
     $fallbackModels = Get-RecommendedModelsFallback -Hw $hw -Tier $ModelTier -Mode $InstallMode
     Write-Host ("Fallback direct model pull plan: {0}" -f ($fallbackModels -join ", ")) -ForegroundColor Yellow
@@ -324,7 +379,13 @@ if (Test-Path $venvPython) {
             Write-Host "[DRY-RUN] ollama pull $m" -ForegroundColor Gray
         } elseif ($ollamaExe -and $daemonUp) {
             Write-Host "Pulling $m ..." -ForegroundColor Cyan
-            & $ollamaExe pull $m
+            $pullExit = Invoke-NativeCommand -FilePath $ollamaExe -Arguments @("pull", $m)
+            if ($pullExit -ne 0) {
+                Write-Host ("[WARN] ollama pull {0} exited with code {1}." -f $m, $pullExit) -ForegroundColor Yellow
+            }
         }
     }
+}
+} finally {
+    Pop-Location
 }

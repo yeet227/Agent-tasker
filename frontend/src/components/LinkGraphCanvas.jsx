@@ -2,12 +2,15 @@ import React, { useMemo, useState } from "react";
 import { Globe, ZoomIn, ZoomOut, RotateCcw, ArrowUpRight, Network } from "lucide-react";
 
 export default function LinkGraphCanvas({ graphs, onCrawl, crawling }) {
-  const [selectedGraphIdx, setSelectedGraphIdx] = useState(0);
+  const [selectedGraphId, setSelectedGraphId] = useState(null);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
   const [zoom, setZoom] = useState(1);
   const [crawlUrl, setCrawlUrl] = useState("https://example.com");
 
-  const activeGraph = graphs[selectedGraphIdx] || graphs[0] || null;
+  const activeGraph =
+    (selectedGraphId ? graphs.find((g) => g.id === selectedGraphId) : null) ||
+    graphs[0] ||
+    null;
 
   const layout = useMemo(() => {
     if (!activeGraph || !activeGraph.nodes?.length) {
@@ -96,15 +99,15 @@ export default function LinkGraphCanvas({ graphs, onCrawl, crawling }) {
           <div className="flex items-center gap-2">
             <select
               id="graph-selector"
-              value={selectedGraphIdx}
+              value={activeGraph?.id || ""}
               onChange={(e) => {
-                setSelectedGraphIdx(Number(e.target.value));
+                setSelectedGraphId(e.target.value);
                 setSelectedNodeId(null);
               }}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
             >
-              {graphs.map((g, idx) => (
-                <option key={g.id} value={idx}>
+              {graphs.map((g) => (
+                <option key={g.id} value={g.id}>
                   {g.root_url} ({g.metrics?.total_nodes ?? g.nodes?.length ?? 0} nodes)
                 </option>
               ))}
@@ -305,14 +308,16 @@ export default function LinkGraphCanvas({ graphs, onCrawl, crawling }) {
                     <span>In-Degree: {selectedNode.in_degree}</span>
                     <span>Out-Degree: {selectedNode.out_degree}</span>
                   </div>
-                  <a
-                    href={selectedNode.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 pt-1 text-sky-400 hover:underline"
-                  >
-                    Open URL <ArrowUpRight className="h-3 w-3" />
-                  </a>
+                  {/^https?:\/\//i.test(selectedNode.url || "") && (
+                    <a
+                      href={selectedNode.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 pt-1 text-sky-400 hover:underline"
+                    >
+                      Open URL <ArrowUpRight className="h-3 w-3" />
+                    </a>
+                  )}
                 </div>
               ) : (
                 <p className="mt-1 text-xs text-slate-500">

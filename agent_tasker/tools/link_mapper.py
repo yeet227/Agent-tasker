@@ -120,10 +120,16 @@ class LinkMapperService:
         context: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         ctx = context or ToolExecutionContext()
-        seed_parsed = urlparse(url)
+        safe_max_pages = max(1, min(int(max_pages or 3), 6))
+        safe_max_links = max(1, min(int(max_links_per_page or 12), 50))
+        seed_parsed = urlparse(url.strip())
         if not seed_parsed.scheme:
-            url = f"https://{url}"
+            url = f"https://{url.strip()}"
             seed_parsed = urlparse(url)
+        else:
+            url = url.strip()
+        if seed_parsed.scheme not in {"http", "https"} or not seed_parsed.netloc:
+            raise ValueError(f"Invalid crawl target URL: '{url}'")
         seed_domain = seed_parsed.netloc.lower()
 
         queue: deque[str] = deque([url])
@@ -156,7 +162,7 @@ class LinkMapperService:
         crawled_count = 0
         last_error: str | None = None
 
-        while queue and crawled_count < max(1, min(max_pages, 6)):
+        while queue and crawled_count < safe_max_pages:
             current = queue.popleft()
             if current in visited:
                 continue
@@ -173,7 +179,7 @@ class LinkMapperService:
                 soup = BeautifulSoup(resp.text, "html.parser")
                 discovered = 0
                 for anchor in soup.find_all("a", href=True):
-                    if discovered >= max_links_per_page:
+                    if discovered >= safe_max_links:
                         break
                     target_url = _normalize_url(str(anchor["href"]), current)
                     if not target_url or target_url == current:
