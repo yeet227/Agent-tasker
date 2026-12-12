@@ -16,7 +16,24 @@
     />
   </head>
   <body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        style="min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;background:#090d16;color:#cbd5e1;padding:24px;text-align:center;"
+      >
+        <div>
+          <div style="font-size:18px;font-weight:700;color:#f8fafc;">Loading Agent-Tasker Console…</div>
+          <div style="margin-top:8px;font-size:13px;color:#94a3b8;">
+            Connecting to local FastAPI + Ollama services. If this screen persists, check
+            <a href="/api/status" style="color:#38bdf8;">/api/status</a> or browser console (F12).
+          </div>
+          <noscript>
+            <p style="margin-top:12px;color:#fda4af;">
+              JavaScript is disabled in this browser. Enable JavaScript to use the Agent-Tasker Web Interface.
+            </p>
+          </noscript>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

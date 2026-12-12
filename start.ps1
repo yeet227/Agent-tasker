@@ -10,7 +10,8 @@ param(
     [switch]$SkipModels,
     [switch]$SkipOllamaInstall,
     [switch]$NoServe,
-    [switch]$ForceRebuildUI
+    [switch]$ForceRebuildUI,
+    [switch]$NoBrowser
 )
 
 $ErrorActionPreference = "Stop"
@@ -149,6 +150,46 @@ function Set-EnvKey {
     Move-Item -Path $tmpPath -Destination $targetPath -Force
 }
 
+function Get-EnvKey {
+    param([string]$FilePath, [string]$Key, [string]$DefaultValue = "")
+    if (-not (Test-Path $FilePath)) { return $DefaultValue }
+    $escapedKey = [regex]::Escape($Key)
+    $lines = Get-Content -Path $FilePath -ErrorAction SilentlyContinue
+    foreach ($line in $lines) {
+        if ($line -match "^\s*$escapedKey=(.*)$") {
+            $val = $Matches[1].Trim()
+            if ($val) { return $val }
+        }
+    }
+    return $DefaultValue
+}
+
+function Find-NpmCommand {
+    $candidates = @("npm.cmd", "npm", "C:\Program Files\nodejs\npm.cmd", "C:\Program Files (x86)\nodejs\npm.cmd")
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Programs\nodejs\npm.cmd")
+    }
+    foreach ($cand in $candidates) {
+        $found = $null
+        if (Test-Path $cand) {
+            $found = $cand
+        } else {
+            $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+            if ($cmd -and $cmd.Source) {
+                $found = $cmd.Source
+            }
+        }
+        if ($found) {
+            $nodeDir = Split-Path -Parent $found
+            if ($nodeDir -and ($env:Path -notlike "*$nodeDir*")) {
+                $env:Path = "$nodeDir;$env:Path"
+            }
+            return $found
+        }
+    }
+    return $null
+}
+
 Push-Location $PSScriptRoot
 try {
 $winInfo = Get-WindowsProfile
@@ -214,17 +255,25 @@ if (Test-Path $sitePackages) {
     [System.IO.File]::WriteAllLines($pthFile, @($PSScriptRoot), $utf8NoBom)
 }
 
-# 3. Initialize .env with detected Windows 10/11 OS profile
+# 3. Initialize .env with detected Windows 10/11 OS profile and IPv4 Ollama endpoint
 $envPath = Join-Path $PSScriptRoot ".env"
 $envExample = Join-Path $PSScriptRoot ".env.example"
 if (-not (Test-Path $envPath)) {
     if (Test-Path $envExample) {
         Copy-Item $envExample $envPath
         Set-EnvKey -FilePath $envPath -Key "TARGET_OS_PROFILE" -Value $winInfo.Profile
+        Set-EnvKey -FilePath $envPath -Key "OLLAMA_BASE_URL" -Value "http://127.0.0.1:11434"
         Write-Host ("Created .env from .env.example (TARGET_OS_PROFILE={0})" -f $winInfo.Profile) -ForegroundColor Green
     } else {
         Write-Host "[WARN] .env.example missing; using default runtime settings." -ForegroundColor Yellow
     }
+}
+
+$cfgHost = Get-EnvKey -FilePath $envPath -Key "HOST" -DefaultValue "127.0.0.1"
+$cfgPort = Get-EnvKey -FilePath $envPath -Key "PORT" -DefaultValue "8000"
+$browserHost = $cfgHost
+if ($cfgHost -eq "0.0.0.0" -or $cfgHost -eq "::" -or $cfgHost -eq "[::]") {
+    $browserHost = "127.0.0.1"
 }
 
 # 4. Automated multi-size AI model provisioning (Ollama + tailored model pack)
@@ -242,46 +291,48 @@ if (-not $SkipModels) {
             & $modelScript @modelParams
         } catch {
             Write-Host ("[WARN] Model provisioning encountered an error: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+            Write-Host "Continuing to start Web Console — you can finish model downloads in the Local AI Models tab." -ForegroundColor Cyan
         }
     }
 }
 
-# 5. Build React + Tailwind Dashboard when needed
+# 5. Build React + Tailwind Dashboard when Node.js is available (otherwise built-in fallback Web UI is served)
 $frontendDir = Join-Path $PSScriptRoot "frontend"
 $frontendDist = Join-Path $frontendDir "dist"
 $frontendIndex = Join-Path $frontendDist "index.html"
 if (Test-Path (Join-Path $frontendDir "package.json")) {
     if ($ForceRebuildUI -or -not (Test-Path $frontendIndex)) {
-        $npmCmd = Get-Command "npm.cmd" -ErrorAction SilentlyContinue
-        if (-not $npmCmd) {
-            $npmCmd = Get-Command "npm" -ErrorAction SilentlyContinue
-        }
-        if ($npmCmd) {
+        $npmExe = Find-NpmCommand
+        if ($npmExe) {
             Write-Host "Building React + Tailwind Dashboard..." -ForegroundColor Yellow
             Push-Location $frontendDir
             try {
-                $npmInstExit = Invoke-NativeCommand -FilePath $npmCmd.Source -Arguments @("install")
+                $npmInstExit = Invoke-NativeCommand -FilePath $npmExe -Arguments @("install")
                 if ($npmInstExit -ne 0) {
-                    Write-Host ("[WARN] npm install exited with code {0}." -f $npmInstExit) -ForegroundColor Yellow
+                    Write-Host ("[WARN] npm install exited with code {0}; built-in Web Console fallback will be used." -f $npmInstExit) -ForegroundColor Yellow
                 } else {
-                    $npmBuildExit = Invoke-NativeCommand -FilePath $npmCmd.Source -Arguments @("run", "build")
+                    $npmBuildExit = Invoke-NativeCommand -FilePath $npmExe -Arguments @("run", "build")
                     if ($npmBuildExit -ne 0) {
-                        Write-Host ("[WARN] npm run build exited with code {0}." -f $npmBuildExit) -ForegroundColor Yellow
+                        Write-Host ("[WARN] npm run build exited with code {0}; built-in Web Console fallback will be used." -f $npmBuildExit) -ForegroundColor Yellow
                     }
                 }
             } finally {
                 Pop-Location
             }
         } else {
-            Write-Host "[WARN] npm not found; skipping frontend build. Install Node.js 20+ to rebuild UI." -ForegroundColor Yellow
+            Write-Host ("[INFO] Node.js / npm not found — Agent-Tasker will serve its built-in Web Console automatically at http://{0}:{1} (no Node.js required)." -f $browserHost, $cfgPort) -ForegroundColor Cyan
         }
     }
 }
 
-# 6. Launch FastAPI + React console safely without crashing on stderr INFO logs
+# 6. Launch FastAPI + Web Console safely without crashing on stderr INFO logs
 if (-not $NoServe) {
-    Write-Host "Starting Agent-Tasker Dashboard & API at http://127.0.0.1:8000 ..." -ForegroundColor Green
-    $serveExit = Invoke-NativeCommand -FilePath $venvPython -Arguments @("-m", "agent_tasker.cli", "serve")
+    Write-Host ("Starting Agent-Tasker Web Console at http://{0}:{1} ..." -f $browserHost, $cfgPort) -ForegroundColor Green
+    $serveArgs = @("-m", "agent_tasker.cli", "serve")
+    if (-not $NoBrowser) {
+        $serveArgs += "--open-browser"
+    }
+    $serveExit = Invoke-NativeCommand -FilePath $venvPython -Arguments $serveArgs
     if ($serveExit -ne 0) {
         Write-Host ("[ERROR] Agent-Tasker server exited with code {0}." -f $serveExit) -ForegroundColor Red
         exit $serveExit

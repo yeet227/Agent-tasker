@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from agent_tasker.config import Settings
@@ -209,12 +211,17 @@ class MCPToolRegistry:
             if accepts_kwargs
             else {k: v for k, v in args.items() if k in sig.parameters and k != "context"}
         )
-        if "context" in sig.parameters:
-            result = tool.handler(**call_kwargs, context=ctx)
+        if inspect.iscoroutinefunction(tool.handler):
+            if "context" in sig.parameters:
+                result = await tool.handler(**call_kwargs, context=ctx)
+            else:
+                result = await tool.handler(**call_kwargs)
         else:
-            result = tool.handler(**call_kwargs)
-        if inspect.isawaitable(result):
-            result = await result
+            if "context" in sig.parameters:
+                call_kwargs["context"] = ctx
+            result = await asyncio.to_thread(partial(tool.handler, **call_kwargs))
+            if inspect.isawaitable(result):
+                result = await result
 
         sanitized = self.credential_proxy.sanitize_payload(result)
         return {

@@ -4,9 +4,10 @@ A **local-first, multi-agent personal assistant** engineered for **Windows 10 an
 
 ## Key Capabilities
 
-1. **Windows 10 & Windows 11 Compatibility + Automated Multi-Size AI Models**
-   - **Zero-Friction Startup (`start.ps1` / `start.bat`):** Written cleanly for PowerShell 5.1+ (Windows 10) and PowerShell 7+ (Windows 11), enforcing TLS 1.2, bypassing Microsoft Store Python stubs, auto-detecting Windows 10 vs. Windows 11 builds (`>= 22000`), and falling back gracefully from `winget` to `choco` or PowerShell CIM/registry diagnostics on older Windows 10 installs.
-   - **Automated Hardware-Tiered AI Model Installer (`install_models.ps1`):** Detects CPU threads, RAM, true 64-bit GPU VRAM, laptop vs. desktop chassis, and free disk space—automatically installing Ollama (if missing) and pulling a **multi-size model pack** suited to your hardware:
+1. **Windows 10 & Windows 11 Compatibility, Reliable Web UI & Multi-Size AI Models**
+   - **Zero-Friction Startup (`start.ps1` / `start.bat`):** Written cleanly for PowerShell 5.1+ (Windows 10) and PowerShell 7+ (Windows 11), enforcing TLS 1.2, bypassing Microsoft Store Python stubs, auto-detecting Windows 10 vs. Windows 11 builds (`>= 22000`), automatically selecting a free port if `:8000` is busy, and opening the working `http://127.0.0.1:<port>` URL automatically (`-NoBrowser` disables auto-open).
+   - **Always-On Web Console & Direct AI Chat:** Serves the React + Tailwind dashboard with strict `.js`/`.css` MIME types (unaffected by Windows registry `.js -> text/plain` issues), plus an automatic **built-in zero-dependency Web Console** fallback if Node.js is absent—featuring a dedicated **AI Assistant Chat** workspace to converse directly with your downloaded local Ollama models (with automatic installed-model fallback and Knowledge Graph grounding).
+   - **Automated Hardware-Tiered AI Model Installer (`install_models.ps1`):** Detects CPU threads, RAM, true 64-bit GPU VRAM, laptop vs. desktop chassis, and free disk space—automatically installing Ollama (if missing), starting `ollama serve`, and streaming a **multi-size model pack** (smallest-first with live progress in both CLI and Web UI) suited to your hardware:
 
 | Hardware Tier | Target Machine | Multi-Size Model Pack (`Primary` + `Fast Worker`) |
 | --- | --- | --- |
@@ -38,12 +39,13 @@ A **local-first, multi-agent personal assistant** engineered for **Windows 10 an
 ## Quick Start (Windows 10 & Windows 11)
 
 ```powershell
-# Auto-detect Windows 10/11, setup Python venv, install Ollama + hardware-matched multi-size models, and launch UI
+# Auto-detect Windows 10/11, setup Python venv, install Ollama + hardware-matched multi-size models, and launch Web UI
 .\start.ps1
 
 # Optional flags:
 .\start.ps1 -ModelTier laptop          # Force laptop small-model pack
 .\start.ps1 -ModelTier all_sizes       # Install Small + Medium + Large/XL multi-size pack
+.\start.ps1 -NoBrowser                 # Start server without opening browser automatically
 .\install_models.ps1 -ModelTier auto   # Standalone hardware detection + model provisioning
 ```
 

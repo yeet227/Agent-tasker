@@ -9,6 +9,7 @@ import {
   GitBranch,
   Layers,
   Lock,
+  MessageSquare,
   Play,
   ShieldCheck,
   Sparkles,
@@ -22,6 +23,7 @@ import LiveLogsPanel from "./components/LiveLogsPanel";
 import MemoryVaultPanel from "./components/MemoryVaultPanel";
 import WatchersGovernorPanel from "./components/WatchersGovernorPanel";
 import ModelHubPanel from "./components/ModelHubPanel";
+import AIChatPanel from "./components/AIChatPanel";
 
 const PRESET_GOALS = [
   {
@@ -56,7 +58,7 @@ async function apiJson(url, options = {}) {
     data = null;
   }
   if (!res.ok) {
-    const detail = (data && (data.detail || data.message)) || `HTTP ${res.status} (${url})`;
+    const detail = (data && (data.detail || data.message || data.error)) || `HTTP ${res.status} (${url})`;
     throw new Error(detail);
   }
   return data;
@@ -77,6 +79,10 @@ export default function App() {
   const [modelCatalog, setModelCatalog] = useState(null);
   const [previewPlan, setPreviewPlan] = useState(null);
   const [busyModel, setBusyModel] = useState(null);
+  const [pullProgress, setPullProgress] = useState(null);
+  const [startingOllama, setStartingOllama] = useState(false);
+  const [selectedChatModel, setSelectedChatModel] = useState("");
+  const [apiOffline, setApiOffline] = useState(false);
   const [kgSearchResults, setKgSearchResults] = useState([]);
   const [kgOverview, setKgOverview] = useState(null);
   const [playbooks, setPlaybooks] = useState([]);
@@ -88,45 +94,79 @@ export default function App() {
   const [busyHitlId, setBusyHitlId] = useState(null);
   const [banner, setBanner] = useState(null);
   const isPollingRef = useRef(false);
+  const prevPullActiveRef = useRef(false);
+  const inspectorFetchedRef = useRef(false);
 
   const fetchAll = useCallback(async () => {
     if (isPollingRef.current) return;
     isPollingRef.current = true;
     try {
-      const [sRes, tRes, wRes, lRes, gRes, hRes, rRes, mRes, pRes, vRes, jRes, iRes, mcRes] =
-        await Promise.all([
-          fetch("/api/status"),
-          fetch("/api/tasks"),
-          fetch("/api/workers"),
-          fetch("/api/logs?limit=120"),
-          fetch("/api/link-graphs"),
-          fetch("/api/hitl"),
-          fetch("/api/restore-points"),
-          fetch("/api/memory/search"),
-          fetch("/api/memory/playbooks"),
-          fetch("/api/memory/vault"),
-          fetch("/api/watchers/jobs"),
-          fetch("/api/watchers/inbox"),
-          fetch("/api/models/catalog"),
-        ]);
-      if (sRes.ok) setStatusData(await sRes.json());
-      if (tRes.ok) setTasks(await tRes.json());
-      if (wRes.ok) setWorkers(await wRes.json());
-      if (lRes.ok) setLogs(await lRes.json());
-      if (gRes.ok) setGraphs(await gRes.json());
-      if (hRes.ok) setHitlItems(await hRes.json());
-      if (rRes.ok) setRestorePoints(await rRes.json());
-      if (mRes.ok) {
-        const mem = await mRes.json();
-        setKgOverview(mem.overview);
+      const settled = await Promise.allSettled([
+        fetch("/api/status"),
+        fetch("/api/tasks"),
+        fetch("/api/workers"),
+        fetch("/api/logs?limit=120"),
+        fetch("/api/link-graphs"),
+        fetch("/api/hitl"),
+        fetch("/api/restore-points"),
+        fetch("/api/memory/search"),
+        fetch("/api/memory/playbooks"),
+        fetch("/api/memory/vault"),
+        fetch("/api/watchers/jobs"),
+        fetch("/api/watchers/inbox"),
+        fetch("/api/models/catalog"),
+        fetch("/api/models/pull-status"),
+      ]);
+
+      const jsonIfOk = async (entry) => {
+        if (entry.status === "fulfilled" && entry.value && entry.value.ok) {
+          return entry.value.json();
+        }
+        return null;
+      };
+
+      const sJson = await jsonIfOk(settled[0]);
+      if (sJson) {
+        setStatusData(sJson);
+        setApiOffline(false);
+      } else {
+        setApiOffline(true);
       }
-      if (pRes.ok) setPlaybooks(await pRes.json());
-      if (vRes.ok) setVaultFiles(await vRes.json());
-      if (jRes.ok) setJobs(await jRes.json());
-      if (iRes.ok) setInboxItems(await iRes.json());
-      if (mcRes.ok) setModelCatalog(await mcRes.json());
+
+      const [tJson, wJson, lJson, gJson, hJson, rJson, mJson, pJson, vJson, jJson, iJson, mcJson, psJson] =
+        await Promise.all(settled.slice(1).map(jsonIfOk));
+
+      if (tJson) setTasks(tJson);
+      if (wJson) setWorkers(wJson);
+      if (lJson) setLogs(lJson);
+      if (gJson) setGraphs(gJson);
+      if (hJson) setHitlItems(hJson);
+      if (rJson) setRestorePoints(rJson);
+      if (mJson) setKgOverview(mJson.overview);
+      if (pJson) setPlaybooks(pJson);
+      if (vJson) setVaultFiles(vJson);
+      if (jJson) setJobs(jJson);
+      if (iJson) setInboxItems(iJson);
+      if (mcJson) setModelCatalog(mcJson);
+      if (psJson) {
+        setPullProgress(psJson);
+        if (prevPullActiveRef.current && !psJson.active) {
+          if (psJson.error) {
+            setBanner({
+              type: "error",
+              text: `Model download error (${psJson.model || "model"}): ${psJson.error}`,
+            });
+          } else {
+            setBanner({
+              type: "success",
+              text: `Local AI model ready (${psJson.model || "pack complete"}). Open AI Assistant Chat to use it!`,
+            });
+          }
+        }
+        prevPullActiveRef.current = Boolean(psJson.active);
+      }
     } catch {
-      // ignore transient polling failure
+      setApiOffline(true);
     } finally {
       isPollingRef.current = false;
     }
@@ -144,12 +184,20 @@ export default function App() {
     }
   }, []);
 
+  const isPullActive = Boolean(pullProgress?.active);
+
   useEffect(() => {
     fetchAll();
-    fetchSystemInspector();
-    const timer = setInterval(fetchAll, 4000);
+    const timer = setInterval(fetchAll, isPullActive ? 1500 : 4000);
     return () => clearInterval(timer);
-  }, [fetchAll, fetchSystemInspector]);
+  }, [fetchAll, isPullActive]);
+
+  useEffect(() => {
+    if (activeTab === "inspector" && !inspectorFetchedRef.current) {
+      inspectorFetchedRef.current = true;
+      fetchSystemInspector();
+    }
+  }, [activeTab, fetchSystemInspector]);
 
   const handleAssignTask = async (e) => {
     e.preventDefault();
@@ -398,24 +446,27 @@ export default function App() {
       const data = await apiJson("/api/models/auto-install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tier, mode, dry_run: dryRun, update_env: !dryRun }),
+        body: JSON.stringify({
+          tier,
+          mode,
+          dry_run: dryRun,
+          update_env: !dryRun,
+          background: !dryRun,
+        }),
       });
-      setPreviewPlan(data.plan);
-      const models = (data.plan?.models_to_install || []).join(", ");
-      const installedCount = (data.results || []).filter(
-        (r) => r.status === "INSTALLED" || r.status === "ALREADY_INSTALLED"
-      ).length;
-      if (!dryRun && installedCount === 0) {
+      if (dryRun) {
+        setPreviewPlan(data.plan);
+        const models = (data.plan?.models_to_install || []).join(", ");
         setBanner({
           type: "warning",
-          text: `Could not install model pack (${data.plan?.resolved_tier}) — verify Ollama is running locally.`,
+          text: `Dry-Run Plan (${data.plan?.resolved_tier}): ${models} (~${data.plan?.total_download_gb} GB)`,
         });
       } else {
+        setPullProgress(data.progress || { active: true, mode: "pack", status: "starting" });
+        prevPullActiveRef.current = true;
         setBanner({
-          type: dryRun ? "warning" : "success",
-          text: dryRun
-            ? `Dry-Run Plan (${data.plan?.resolved_tier}): ${models} (~${data.plan?.total_download_gb} GB)`
-            : `Model Pack Provisioned (${data.plan?.resolved_tier}): Primary=${data.active_primary_model}, Fast=${data.active_fast_model}`,
+          type: "warning",
+          text: "Started background download for hardware-matched AI model pack — watch live progress below.",
         });
       }
       await fetchAll();
@@ -435,11 +486,15 @@ export default function App() {
       const data = await apiJson("/api/models/pull", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model_name: modelName, dry_run: false }),
+        body: JSON.stringify({ model_name: modelName, dry_run: false, background: true }),
       });
+      setPullProgress(
+        data.progress || { active: true, mode: "single", model: modelName, status: "starting" }
+      );
+      prevPullActiveRef.current = true;
       setBanner({
-        type: data.status === "FAILED" ? "warning" : "success",
-        text: data.message,
+        type: "warning",
+        text: `Downloading '${modelName}' in background — watch live progress below.`,
       });
       await fetchAll();
     } catch (err) {
@@ -450,6 +505,49 @@ export default function App() {
     } finally {
       setBusyModel(null);
     }
+  };
+
+  const handleStartOllama = async () => {
+    setStartingOllama(true);
+    try {
+      const data = await apiJson("/api/models/start-ollama", { method: "POST" });
+      if (data.running) {
+        setBanner({
+          type: "success",
+          text: `Local Ollama daemon is ONLINE at ${data.base_url} (${(data.installed_models || []).length} model(s) ready).`,
+        });
+      } else if (!data.binary_found) {
+        setBanner({
+          type: "error",
+          text: "Ollama is not installed on this PC yet. Run .\\install_models.ps1 or install from https://ollama.com/download.",
+        });
+      } else {
+        setBanner({
+          type: "warning",
+          text: data.start_error
+            ? `Failed to start Ollama: ${data.start_error}`
+            : "Ollama daemon did not answer on port 11434 yet. Check if Ollama is starting or run 'ollama serve'.",
+        });
+      }
+      await fetchAll();
+    } catch (err) {
+      setBanner({ type: "error", text: `Start Ollama failed: ${err.message}` });
+    } finally {
+      setStartingOllama(false);
+    }
+  };
+
+  const handleSendChat = async (payload) => {
+    return apiJson("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  };
+
+  const handleChatWithModel = (modelName) => {
+    setSelectedChatModel(modelName);
+    setActiveTab("chat");
   };
 
   const handleSelectModels = async (primaryModel, fastModel) => {
@@ -554,6 +652,15 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
+        {apiOffline && (
+          <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+            <span>
+              Cannot reach the local Agent-Tasker backend API (/api/status). Make sure the server window (`start.ps1` or `agent_tasker.cli serve`) is still running.
+            </span>
+          </div>
+        )}
+
         {/* Natural Language Command Center */}
         <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <form onSubmit={handleAssignTask} className="flex flex-col gap-3 sm:flex-row">
@@ -617,8 +724,9 @@ export default function App() {
         <nav className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
           {[
             { id: "workers", label: "Swarm & Reports", icon: Layers, count: workers.length },
-            { id: "hitl", label: "HITL & Restore Points", icon: Lock, count: pendingHitlCount },
+            { id: "chat", label: "AI Assistant Chat", icon: MessageSquare },
             { id: "models", label: "Local AI Models", icon: Sparkles, count: modelCatalog?.catalog?.length },
+            { id: "hitl", label: "HITL & Restore Points", icon: Lock, count: pendingHitlCount },
             { id: "memory", label: "Memory & Vault", icon: BookOpen, count: vaultFiles.length },
             { id: "watchers", label: "Watchers & Governor", icon: Gauge, count: jobs.length },
             { id: "graph", label: "Link-Graph", icon: GitBranch, count: graphs.length },
@@ -765,6 +873,18 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === "chat" && (
+          <AIChatPanel
+            modelCatalog={modelCatalog}
+            selectedChatModel={selectedChatModel}
+            onChangeChatModel={setSelectedChatModel}
+            onOpenModelHub={() => setActiveTab("models")}
+            onStartOllama={handleStartOllama}
+            startingOllama={startingOllama}
+            onSendChat={handleSendChat}
+          />
+        )}
+
         {activeTab === "hitl" && (
           <HITLQueuePanel
             items={hitlItems}
@@ -781,10 +901,14 @@ export default function App() {
             modelCatalog={modelCatalog}
             previewPlan={previewPlan}
             busyModel={busyModel}
+            pullProgress={pullProgress}
+            startingOllama={startingOllama}
+            onStartOllama={handleStartOllama}
             onPreviewPlan={handlePreviewPlan}
             onAutoInstall={handleAutoInstallModels}
             onPullModel={handlePullModel}
             onSelectModels={handleSelectModels}
+            onChatWithModel={handleChatWithModel}
           />
         )}
 

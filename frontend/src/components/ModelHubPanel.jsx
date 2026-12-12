@@ -1,5 +1,16 @@
 import React, { useState } from "react";
-import { Cpu, Download, HardDrive, Laptop, Monitor, CheckCircle2, Play, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Download,
+  HardDrive,
+  Laptop,
+  MessageSquare,
+  Monitor,
+  Play,
+  Sparkles,
+} from "lucide-react";
 
 const SIZE_BADGE = {
   small: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
@@ -12,10 +23,14 @@ export default function ModelHubPanel({
   modelCatalog,
   previewPlan,
   busyModel,
+  pullProgress,
+  startingOllama,
+  onStartOllama,
   onPreviewPlan,
   onAutoInstall,
   onPullModel,
   onSelectModels,
+  onChatWithModel,
 }) {
   const [selectedTier, setSelectedTier] = useState("auto");
   const [installMode, setInstallMode] = useState("pack");
@@ -33,6 +48,7 @@ export default function ModelHubPanel({
     ollama,
     tiers,
     catalog,
+    custom_installed_models = [],
     active_primary_model,
     active_fast_model,
     recommended_plan,
@@ -40,6 +56,11 @@ export default function ModelHubPanel({
 
   const FormIcon = hardware?.is_laptop ? Laptop : Monitor;
   const activePlan = previewPlan || recommended_plan;
+  const isPulling = Boolean(busyModel || pullProgress?.active);
+  const showProgressBar = Boolean(
+    pullProgress && (pullProgress.active || pullProgress.error || (pullProgress.status && pullProgress.status !== "idle"))
+  );
+  const pct = Math.max(0, Math.min(100, Number(pullProgress?.percent || 0)));
 
   return (
     <div className="space-y-4">
@@ -72,11 +93,36 @@ export default function ModelHubPanel({
             >
               Ollama: {ollama?.running ? "ONLINE" : "NOT RUNNING"}
             </span>
+            {!ollama?.running && ollama?.binary_found && onStartOllama && (
+              <button
+                id="start-ollama-btn"
+                type="button"
+                disabled={startingOllama}
+                onClick={onStartOllama}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-600/80 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+              >
+                <Play className="h-3 w-3" />
+                {startingOllama ? "Starting..." : "Start Local Ollama"}
+              </button>
+            )}
             <span className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-300">
               Recommended: {hardware?.recommended_tier}
             </span>
           </div>
         </div>
+
+        {!ollama?.running && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+              <span>
+                {ollama?.binary_found
+                  ? `Ollama binary detected (${ollama.binary_path}), but the background service is stopped. Click 'Start Local Ollama' before pulling or chatting.`
+                  : "Ollama is not installed or not on PATH yet. Run .\\install_models.ps1 in Windows PowerShell or install from https://ollama.com/download."}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Active Models & Automated Tier Installer */}
         <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
@@ -135,7 +181,7 @@ export default function ModelHubPanel({
               <button
                 id="preview-models-btn"
                 type="button"
-                disabled={Boolean(busyModel)}
+                disabled={isPulling}
                 onClick={() => onPreviewPlan(selectedTier, installMode)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50"
               >
@@ -146,14 +192,52 @@ export default function ModelHubPanel({
               <button
                 id="auto-install-models-btn"
                 type="button"
-                disabled={Boolean(busyModel)}
+                disabled={isPulling}
                 onClick={() => onAutoInstall(selectedTier, installMode, false)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
               >
                 <Download className="h-3.5 w-3.5" />
-                {busyModel === "__pack__" ? "Installing..." : "Auto-Install Models"}
+                {isPulling && (busyModel === "__pack__" || pullProgress?.mode === "pack")
+                  ? "Downloading Pack..."
+                  : "Auto-Install Models"}
               </button>
             </div>
+
+            {showProgressBar && (
+              <div
+                id="model-pull-progress"
+                className={`rounded-lg border px-3 py-2 space-y-1.5 ${
+                  pullProgress.error
+                    ? "border-rose-500/40 bg-rose-500/10"
+                    : "border-sky-500/30 bg-slate-900/90"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className={pullProgress.error ? "text-rose-200" : "text-sky-200"}>
+                    {pullProgress.error
+                      ? `Download error (${pullProgress.model || "model"}): ${pullProgress.error}`
+                      : `${
+                          pullProgress.pack_total > 1 && pullProgress.pack_index > 0
+                            ? `[${pullProgress.pack_index}/${pullProgress.pack_total}] `
+                            : ""
+                        }${pullProgress.model || "model"} — ${pullProgress.status || "downloading"}${
+                          pullProgress.total_mb > 0
+                            ? ` (${pullProgress.completed_mb} / ${pullProgress.total_mb} MB)`
+                            : ""
+                        }`}
+                  </span>
+                  <span className="text-slate-300">{pct.toFixed(1)}%</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-950 border border-slate-800">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      pullProgress.error ? "bg-rose-500" : "bg-sky-500"
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {activePlan && (
               <div
@@ -180,6 +264,49 @@ export default function ModelHubPanel({
         </div>
       </div>
 
+      {/* Custom Installed Local Ollama Models (if any outside catalog) */}
+      {custom_installed_models.length > 0 && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-300">
+            Other Installed Local Ollama Models ({custom_installed_models.length})
+          </h3>
+          <div className="flex flex-wrap gap-2.5">
+            {custom_installed_models.map((name) => (
+              <div
+                key={name}
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2"
+              >
+                <span className="font-mono text-xs font-semibold text-slate-100">{name}</span>
+                <button
+                  type="button"
+                  onClick={() => onSelectModels(name, active_fast_model)}
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20"
+                >
+                  Set Primary
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectModels(active_primary_model, name)}
+                  className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  Set Fast
+                </button>
+                {onChatWithModel && (
+                  <button
+                    type="button"
+                    onClick={() => onChatWithModel(name)}
+                    className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
+                  >
+                    <MessageSquare className="h-3 w-3" />
+                    Chat
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Multi-Size Model Catalog */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <div className="mb-3 flex items-center gap-2">
@@ -193,6 +320,9 @@ export default function ModelHubPanel({
           {catalog?.map((item) => {
             const isPrimary = item.name === active_primary_model;
             const isFast = item.name === active_fast_model;
+            const pullingThis =
+              (pullProgress?.active && pullProgress?.model === item.name) ||
+              busyModel === item.name;
             return (
               <div
                 key={item.name}
@@ -251,11 +381,11 @@ export default function ModelHubPanel({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={Boolean(busyModel)}
+                      disabled={isPulling}
                       onClick={() => onPullModel(item.name)}
                       className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                     >
-                      {busyModel === item.name ? "Pulling..." : "Pull"}
+                      {pullingThis ? "Pulling..." : item.installed ? "Re-Pull" : "Pull"}
                     </button>
                     <button
                       type="button"
@@ -271,6 +401,16 @@ export default function ModelHubPanel({
                     >
                       Set Fast
                     </button>
+                    {item.installed && onChatWithModel && (
+                      <button
+                        type="button"
+                        onClick={() => onChatWithModel(item.name)}
+                        className="inline-flex items-center gap-1 rounded bg-sky-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
+                      >
+                        <MessageSquare className="h-3 w-3" />
+                        Chat
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

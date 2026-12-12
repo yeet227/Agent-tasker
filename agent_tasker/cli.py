@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+import socket
+import threading
+import time
+import webbrowser
 
+import httpx
 import typer
 import uvicorn
 from rich.console import Console
@@ -28,17 +34,117 @@ app.add_typer(models_app, name="models")
 console = Console()
 
 
+def _is_port_free(host: str, port: int) -> bool:
+    clean_host = (host or "127.0.0.1").strip().strip("[]") or "127.0.0.1"
+    family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((clean_host, int(port)))
+            return True
+        except OSError:
+            return False
+
+
+def _resolve_bind_and_browser_url(
+    bind_host: str,
+    requested_port: int,
+    *,
+    auto_port: bool = True,
+) -> tuple[str, int, str, bool]:
+    """Resolve safe bind host, an available port, and a browser-clickable localhost IP URL."""
+    clean_bind = (bind_host or "127.0.0.1").strip() or "127.0.0.1"
+    browser_host = "127.0.0.1" if clean_bind in {"0.0.0.0", "::", "[::]", ""} else clean_bind
+
+    if _is_port_free(clean_bind, requested_port):
+        return clean_bind, requested_port, browser_host, False
+
+    if not auto_port:
+        raise RuntimeError(
+            f"Port {requested_port} on {clean_bind} is already in use. "
+            "Stop the existing process or pass --port <other_port>."
+        )
+
+    for cand in range(requested_port + 1, requested_port + 21):
+        if _is_port_free(clean_bind, cand):
+            return clean_bind, cand, browser_host, True
+
+    raise RuntimeError(
+        f"No free port available near {requested_port} on {clean_bind} (checked +1..+20)."
+    )
+
+
+def _open_browser_when_ready(browser_url: str, probe_url: str) -> None:
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        try:
+            resp = httpx.get(probe_url, timeout=1.5)
+            if resp.status_code == 200:
+                webbrowser.open(browser_url)
+                return
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+
 @app.command()
 def serve(
     host: str | None = typer.Option(None, help="Bind host (default from .env)"),
     port: int | None = typer.Option(None, help="Bind port (default from .env)"),
+    auto_port: bool = typer.Option(
+        True, "--auto-port/--no-auto-port", help="Automatically switch to a free port if busy"
+    ),
+    open_browser: bool = typer.Option(
+        False, "--open-browser/--no-open-browser", help="Open Web UI once server is listening"
+    ),
 ) -> None:
-    """Start the local FastAPI + React Web Dashboard."""
+    """Start the local FastAPI + Web Console Dashboard."""
     settings = get_settings()
+    req_host = host or settings.host
+    req_port = port or settings.port
+    try:
+        bind_host, actual_port, browser_host, shifted = _resolve_bind_and_browser_url(
+            req_host, req_port, auto_port=auto_port
+        )
+    except RuntimeError as exc:
+        console.print(f"[red]Error:[/] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    dist_index = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html"
+    ui_mode = (
+        "React + Tailwind Dashboard"
+        if dist_index.exists()
+        else "Built-in Zero-Dependency Web Console"
+    )
+    browser_url = f"http://{browser_host}:{actual_port}"
+    localhost_url = f"http://localhost:{actual_port}"
+    lines = [
+        f"[bold green]Open Web UI:[/] [bold cyan]{browser_url}[/]  (or {localhost_url})",
+        f"[bold]UI Mode:[/] {ui_mode}",
+        f"[bold]LLM Config:[/] provider={settings.llm_provider} | model={settings.ollama_model} | ollama={settings.ollama_base_url}",
+    ]
+    if shifted:
+        lines.insert(
+            0,
+            f"[yellow]Port {req_port} was already in use — switched automatically to free port {actual_port}.[/]",
+        )
+    if bind_host in {"0.0.0.0", "::"}:
+        lines.append(
+            f"[dim]Listening on all interfaces ({bind_host}:{actual_port}); open via {browser_url} in your browser.[/]"
+        )
+
+    console.print(Panel("\n".join(lines), title="Agent-Tasker v2.1 Web Interface", border_style="cyan"))
+
+    if open_browser:
+        threading.Thread(
+            target=_open_browser_when_ready,
+            args=(browser_url, f"{browser_url}/api/status"),
+            daemon=True,
+        ).start()
+
     uvicorn.run(
         "agent_tasker.api:app",
-        host=host or settings.host,
-        port=port or settings.port,
+        host=bind_host,
+        port=actual_port,
         reload=False,
     )
 
@@ -227,6 +333,30 @@ def models_list() -> None:
     console.print(table)
 
 
+def _make_cli_pull_printer():
+    last_state: dict[str, object] = {"key": None, "bucket": -1}
+
+    def _on_progress(snap: dict[str, object]) -> None:
+        model = str(snap.get("model") or "")
+        status = str(snap.get("status") or "")
+        pct = float(snap.get("percent") or 0.0)
+        bucket = int(pct // 5)
+        key = (model, status)
+        if key == last_state["key"] and bucket == last_state["bucket"] and pct < 100.0:
+            return
+        last_state["key"] = key
+        last_state["bucket"] = bucket
+        idx = int(snap.get("pack_index") or 0)
+        total = int(snap.get("pack_total") or 0)
+        prefix = f"[{idx}/{total}] " if total > 1 and idx > 0 else ""
+        comp_mb = float(snap.get("completed_mb") or 0.0)
+        tot_mb = float(snap.get("total_mb") or 0.0)
+        size_txt = f" ({comp_mb}/{tot_mb} MB)" if tot_mb > 0 else ""
+        console.print(f"  {prefix}[cyan]{model}[/]: {status} {pct:.1f}%{size_txt}")
+
+    return _on_progress
+
+
 @models_app.command("auto-install")
 def models_auto_install(
     tier: str = typer.Option("auto", help="auto|ultra_light|laptop|desktop|workstation|enthusiast|all_sizes"),
@@ -242,6 +372,7 @@ def models_auto_install(
             mode=mode,
             update_env=not no_env,
             dry_run=dry_run,
+            progress_callback=None if dry_run else _make_cli_pull_printer(),
         )
     )
     console.print(
@@ -249,8 +380,17 @@ def models_auto_install(
         f"[bold]Primary:[/] {result['active_primary_model']} | "
         f"[bold]Fast Worker:[/] {result['active_fast_model']}"
     )
+    failed_any = False
     for r in result["results"]:
-        console.print(f"  - {r['model']}: {r['status']} ({r.get('message', '')})")
+        st = r.get("status", "")
+        if st == "FAILED":
+            failed_any = True
+        console.print(f"  - {r['model']}: {st} ({r.get('message', '')})")
+    if failed_any and not dry_run:
+        console.print(
+            "[yellow]Tip:[/] You can start the web UI now and finish downloading models from the "
+            "[bold]Local AI Models[/] tab (or run `ollama serve` then retry)."
+        )
 
 
 @models_app.command("pull")
@@ -260,7 +400,13 @@ def models_pull(
 ) -> None:
     """Pull a specific Ollama model."""
     orchestrator = SupervisorOrchestrator(settings=get_settings())
-    res = asyncio.run(orchestrator.model_manager.pull_model(model_name, dry_run=dry_run))
+    res = asyncio.run(
+        orchestrator.model_manager.pull_model(
+            model_name,
+            dry_run=dry_run,
+            progress_callback=None if dry_run else _make_cli_pull_printer(),
+        )
+    )
     console.print(res)
 
 

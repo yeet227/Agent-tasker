@@ -4,28 +4,82 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import mimetypes
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from agent_tasker.agents.supervisor import SupervisorOrchestrator
 from agent_tasker.config import Settings, get_settings
+from agent_tasker.fallback_ui import render_fallback_dashboard_html
 from agent_tasker.guardrails.ethics import EthicalBoundaryViolation
 from agent_tasker.guardrails.governor import CredentialAccessViolation
 from agent_tasker.tools.mcp_registry import ToolExecutionContext
 from agent_tasker.watchers.inbox_watcher import InboxFolderWatcher
 from agent_tasker.watchers.scheduler import BackgroundSchedulerDaemon
 
+_WEB_MIME_OVERRIDES: dict[str, str] = {
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".cjs": "application/javascript",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".json": "application/json",
+    ".wasm": "application/wasm",
+    ".html": "text/html",
+}
+
+
+def _register_web_mimetypes() -> None:
+    """Force standard web MIME types so Windows Registry HKCR/.js=text/plain never blocks ES modules."""
+    mimetypes.init()
+    for ext, mime in _WEB_MIME_OVERRIDES.items():
+        mimetypes.add_type(mime, ext, strict=True)
+        mimetypes.add_type(mime, ext, strict=False)
+
+
+_register_web_mimetypes()
+
+
+class StrictMimeStaticFiles(StaticFiles):
+    """StaticFiles subclass that guarantees JS/CSS MIME types on Windows hosts."""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        ext = Path(path).suffix.lower()
+        mime = _WEB_MIME_OVERRIDES.get(ext)
+        if mime:
+            ct = (
+                f"{mime}; charset=utf-8"
+                if mime.startswith(("text/", "application/javascript", "application/json"))
+                else mime
+            )
+            response.headers["content-type"] = ct
+            response.media_type = mime
+        return response
+
 
 class CreateTaskRequest(BaseModel):
     goal: str = Field(..., min_length=2)
     wait_for_completion: bool = Field(default=True)
+
+
+class ChatMessageItem(BaseModel):
+    role: str = Field(default="user")
+    content: str = Field(..., min_length=1)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    history: list[ChatMessageItem] = Field(default_factory=list)
+    model: str | None = Field(default=None)
+    use_knowledge_graph: bool = Field(default=True)
 
 
 class CrawlGraphRequest(BaseModel):
@@ -78,11 +132,13 @@ class AutoInstallModelsRequest(BaseModel):
     mode: str = Field(default="pack")
     dry_run: bool = Field(default=False)
     update_env: bool = Field(default=True)
+    background: bool = Field(default=False)
 
 
 class PullModelRequest(BaseModel):
     model_name: str
     dry_run: bool = Field(default=False)
+    background: bool = Field(default=False)
 
 
 class SelectModelRequest(BaseModel):
@@ -91,8 +147,21 @@ class SelectModelRequest(BaseModel):
     update_env: bool = Field(default=True)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    frontend_dist_dir: Path | str | None = None,
+) -> FastAPI:
+    _register_web_mimetypes()
     cfg = settings or get_settings()
+    frontend_dist = (
+        Path(frontend_dist_dir)
+        if frontend_dist_dir is not None
+        else (Path(__file__).resolve().parent.parent / "frontend" / "dist")
+    )
+    index_html = frontend_dist / "index.html"
+    ui_mode = "react_dist" if index_html.exists() else "builtin_fallback"
+
     orchestrator = SupervisorOrchestrator(settings=cfg)
     inbox_watcher = InboxFolderWatcher(
         inbox_dir=cfg.watched_inbox_dir,
@@ -115,7 +184,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             event_type="SYSTEM_BOOT",
             message=(
                 f"Agent-Tasker v2.1 initialized (OS profile={cfg.target_os_profile}, "
-                f"rate_limit=1req/{cfg.per_domain_rate_limit_seconds}s, "
+                f"ui_mode={ui_mode}, rate_limit=1req/{cfg.per_domain_rate_limit_seconds}s, "
                 f"hitl_mode={cfg.hitl_execution_mode}, daemons={cfg.enable_background_daemons})"
             ),
             worker_id="supervisor",
@@ -152,9 +221,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         subtasks = orchestrator.store.list_subtasks(limit=100)
         active_workers = sum(1 for s in subtasks if s["status"] == "RUNNING")
         pending_hitl = len(orchestrator.store.list_hitl_requests(status="PENDING_APPROVAL"))
-        hw = orchestrator.model_manager.detect_hardware_profile()
+        hw = await asyncio.to_thread(orchestrator.model_manager.detect_hardware_profile)
         return {
             "version": "2.1.0",
+            "ui_mode": ui_mode,
             "llm": orchestrator.llm.active_provider_info(),
             "os_info": hw["os_info"],
             "hardware": hw,
@@ -425,11 +495,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         processed = await asyncio.to_thread(inbox_watcher.scan_and_process_once)
         return {"processed_count": len(processed), "processed": processed}
 
-    # ---- Multi-Size Local AI Models & Hardware Provisioning ----
+    # ---- Multi-Size Local AI Models, Chat & Hardware Provisioning ----
 
     @app.get("/api/models/hardware")
     async def get_models_hardware() -> dict[str, Any]:
-        hw = orchestrator.model_manager.detect_hardware_profile()
+        hw = await asyncio.to_thread(orchestrator.model_manager.detect_hardware_profile)
         plan = orchestrator.model_manager.build_install_plan(
             tier=cfg.model_tier, mode="pack", hardware=hw
         )
@@ -442,12 +512,71 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/models/plan")
     async def get_models_plan(tier: str = "auto", mode: str = "pack") -> dict[str, Any]:
-        hw = orchestrator.model_manager.detect_hardware_profile()
+        hw = await asyncio.to_thread(orchestrator.model_manager.detect_hardware_profile)
         plan = orchestrator.model_manager.build_install_plan(tier=tier, mode=mode, hardware=hw)
         return {"hardware": hw, "plan": plan}
 
+    @app.get("/api/models/pull-status")
+    async def get_models_pull_status() -> dict[str, Any]:
+        return orchestrator.model_manager.get_pull_progress()
+
+    @app.post("/api/models/start-ollama")
+    async def start_local_ollama() -> dict[str, Any]:
+        return await orchestrator.model_manager.ensure_ollama_running(wait_seconds=15.0)
+
+    def _spawn_background_pull(coro_factory: Any, label: str) -> asyncio.Task[Any]:
+        bg = asyncio.create_task(coro_factory)
+        background_tasks.add(bg)
+        orchestrator.model_manager._active_pull_task = bg
+
+        def _on_pull_done(t: asyncio.Task[Any]) -> None:
+            background_tasks.discard(t)
+            if orchestrator.model_manager._active_pull_task is t:
+                orchestrator.model_manager._active_pull_task = None
+            if not t.cancelled() and t.exception() is not None:
+                err_msg = str(t.exception())
+                orchestrator.model_manager._update_pull_state(
+                    active=False, status="failed", error=err_msg
+                )
+                orchestrator.store.add_log(
+                    level="ERROR",
+                    event_type="MODEL_PULL_BACKGROUND_ERROR",
+                    message=f"Background model pull ({label}) failed: {err_msg}",
+                    worker_id="model-manager",
+                )
+
+        bg.add_done_callback(_on_pull_done)
+        return bg
+
     @app.post("/api/models/auto-install")
     async def auto_install_models(payload: AutoInstallModelsRequest) -> dict[str, Any]:
+        if payload.background and not payload.dry_run:
+            progress = orchestrator.model_manager.get_pull_progress()
+            if progress.get("active"):
+                return {"status": "ALREADY_IN_PROGRESS", "progress": progress}
+            orchestrator.model_manager._update_pull_state(
+                active=True,
+                mode="pack",
+                model=None,
+                status="queued",
+                percent=0.0,
+                completed_mb=0.0,
+                total_mb=0.0,
+                error=None,
+            )
+            _spawn_background_pull(
+                orchestrator.model_manager.install_tier_pack(
+                    tier=payload.tier,
+                    mode=payload.mode,
+                    update_env=payload.update_env,
+                    dry_run=False,
+                ),
+                f"tier={payload.tier}",
+            )
+            return {
+                "status": "STARTED",
+                "progress": orchestrator.model_manager.get_pull_progress(),
+            }
         return await orchestrator.model_manager.install_tier_pack(
             tier=payload.tier,
             mode=payload.mode,
@@ -457,6 +586,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/models/pull")
     async def pull_single_model(payload: PullModelRequest) -> dict[str, Any]:
+        if payload.background and not payload.dry_run:
+            progress = orchestrator.model_manager.get_pull_progress()
+            if progress.get("active"):
+                return {"status": "ALREADY_IN_PROGRESS", "progress": progress}
+            orchestrator.model_manager._update_pull_state(
+                active=True,
+                mode="single",
+                model=payload.model_name,
+                pack_models=[payload.model_name],
+                pack_index=1,
+                pack_total=1,
+                status="queued",
+                percent=0.0,
+                completed_mb=0.0,
+                total_mb=0.0,
+                error=None,
+            )
+            _spawn_background_pull(
+                orchestrator.model_manager.pull_model(payload.model_name, dry_run=False),
+                payload.model_name,
+            )
+            return {
+                "status": "STARTED",
+                "model": payload.model_name,
+                "progress": orchestrator.model_manager.get_pull_progress(),
+            }
         return await orchestrator.model_manager.pull_model(
             payload.model_name, dry_run=payload.dry_run
         )
@@ -471,6 +626,82 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chat")
+    async def chat_with_local_ai(payload: ChatRequest) -> dict[str, Any]:
+        try:
+            orchestrator.ethics.validate_text(
+                payload.message, task_id="ai-chat", worker_id="chat-ui"
+            )
+            orchestrator.credential_proxy.validate_arguments(
+                "ai_chat",
+                {"message": payload.message, "history": [h.model_dump() for h in payload.history]},
+                task_id="ai-chat",
+                worker_id="chat-ui",
+            )
+            for item in payload.history[-10:]:
+                orchestrator.ethics.validate_text(
+                    item.content, task_id="ai-chat", worker_id="chat-ui"
+                )
+        except (EthicalBoundaryViolation, CredentialAccessViolation) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        kg_context_used = 0
+        system_prompt = (
+            "You are Agent-Tasker's local-first AI assistant running privately on the user's machine. "
+            "Be clear, helpful, accurate, and concise."
+        )
+        if payload.use_knowledge_graph:
+            kg_hits = await asyncio.to_thread(
+                orchestrator.knowledge_graph.semantic_search, payload.message, top_k=3
+            )
+            if kg_hits:
+                kg_context_used = len(kg_hits)
+                context_lines = [
+                    f"- [{h.get('title', 'Doc')}] ({h.get('source_url', 'local')}): {str(h.get('excerpt', ''))[:320]}"
+                    for h in kg_hits
+                ]
+                system_prompt += "\n\nRelevant Local Knowledge Graph context:\n" + "\n".join(
+                    context_lines
+                )
+
+        messages = [
+            {"role": item.role, "content": item.content}
+            for item in payload.history[-10:]
+        ]
+        messages.append({"role": "user", "content": payload.message})
+
+        res = await orchestrator.llm.chat(
+            messages,
+            model_override=payload.model,
+            system_prompt=system_prompt,
+        )
+        safe_reply = orchestrator.credential_proxy.redact_secrets(str(res.get("content") or ""))
+        orchestrator.store.add_log(
+            level="INFO" if res.get("ok") else "WARNING",
+            event_type="AI_CHAT_RESPONSE" if res.get("ok") else "AI_CHAT_UNAVAILABLE",
+            message=(
+                f"AI Chat answered via {res.get('provider')} ({res.get('model')})"
+                if res.get("ok")
+                else f"AI Chat unavailable: {res.get('error')}"
+            ),
+            worker_id="chat-ui",
+            metadata={
+                "provider": res.get("provider"),
+                "model": res.get("model"),
+                "fallback_model_used": bool(res.get("fallback_model_used")),
+                "kg_context_used": kg_context_used,
+            },
+        )
+        return {
+            "ok": bool(res.get("ok")),
+            "reply": safe_reply,
+            "provider": res.get("provider"),
+            "model": res.get("model"),
+            "fallback_model_used": bool(res.get("fallback_model_used")),
+            "kg_context_used": kg_context_used,
+            "error": res.get("error"),
+        }
 
     # ---- MCP Discovery & Invocation ----
 
@@ -489,14 +720,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Serve built React + Tailwind UI if present
-    frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
-    index_html = frontend_dist / "index.html"
+    # Serve built React + Tailwind UI if present, otherwise built-in zero-dependency Web Console
     if index_html.exists():
         dist_root = frontend_dist.resolve()
         assets_dir = frontend_dist / "assets"
         if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+            app.mount("/assets", StrictMimeStaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/")
+        async def serve_spa_root() -> FileResponse:
+            return FileResponse(str(index_html), media_type="text/html")
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str) -> FileResponse:
@@ -508,8 +741,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not candidate.is_relative_to(dist_root):
                     raise HTTPException(status_code=403, detail="Invalid asset path")
                 if candidate.exists() and candidate.is_file():
-                    return FileResponse(str(candidate))
-            return FileResponse(str(index_html))
+                    mime = _WEB_MIME_OVERRIDES.get(candidate.suffix.lower())
+                    return FileResponse(str(candidate), media_type=mime)
+            return FileResponse(str(index_html), media_type="text/html")
+    else:
+        @app.get("/")
+        async def serve_builtin_root() -> HTMLResponse:
+            return HTMLResponse(content=render_fallback_dashboard_html())
+
+        @app.get("/{full_path:path}")
+        async def serve_builtin_fallback(full_path: str) -> HTMLResponse:
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            return HTMLResponse(content=render_fallback_dashboard_html())
 
     return app
 

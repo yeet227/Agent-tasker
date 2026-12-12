@@ -708,6 +708,45 @@ class SupervisorOrchestrator:
             verification_report = ver.model_dump()
             report_sections.append(f"### [verifier_agent] Pre-Delivery Audit ({ver.status})\n{ver.summary}")
 
+        ai_synthesis: str | None = None
+        ai_model_used: str | None = None
+        if self.settings.llm_provider != "heuristic" and results:
+            worker_context_parts: list[str] = []
+            for r in results[:6]:
+                out = r.get("output", {})
+                snippet = str(out.get("summary") or "")[:650]
+                if snippet:
+                    worker_context_parts.append(
+                        f"- [{r['worker_type']}] {r['title']}: {snippet}"
+                    )
+            worker_context = self.credential_proxy.redact_secrets("\n".join(worker_context_parts))
+            if worker_context.strip():
+                chat_res = await self.llm.chat(
+                    [
+                        {
+                            "role": "user",
+                            "content": (
+                                f"User goal: {goal}\n\n"
+                                f"Collected worker findings:\n{worker_context}\n\n"
+                                "Provide a concise, helpful plain-English executive summary "
+                                "directly addressing the user's goal based only on these findings."
+                            ),
+                        }
+                    ],
+                    system_prompt=(
+                        "You are the Agent-Tasker Supervisor Assistant. Summarize verified findings "
+                        "clearly, accurately, and concisely for the user on Windows 10/11."
+                    ),
+                )
+                if chat_res.get("ok") and chat_res.get("content"):
+                    ai_synthesis = self.credential_proxy.redact_secrets(str(chat_res["content"]))
+                    ai_model_used = str(chat_res.get("model") or self.settings.ollama_model)
+                    insert_idx = 2 if len(report_sections) > 1 and strategies_used else 1
+                    report_sections.insert(
+                        insert_idx,
+                        f"### [local_ai] Executive Summary ({ai_model_used})\n{ai_synthesis}",
+                    )
+
         report_markdown = self.credential_proxy.redact_secrets("\n\n".join(report_sections))
         summary: dict[str, Any] = {
             "worker_count": len(results),
@@ -720,6 +759,8 @@ class SupervisorOrchestrator:
             "hitl_request_ids": hitl_ids,
             "sources": clean_sources,
             "verification": verification_report,
+            "ai_synthesis": ai_synthesis,
+            "ai_model_used": ai_model_used,
             "tokens_used": self.governor.get_task_tokens(task_id),
             "report_markdown": report_markdown,
         }

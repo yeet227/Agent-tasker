@@ -210,9 +210,43 @@ function Resolve-OllamaExecutable {
     return $null
 }
 
+function Refresh-SessionPath {
+    $parts = @()
+    if ($env:LOCALAPPDATA) {
+        $localOllama = Join-Path $env:LOCALAPPDATA "Programs\Ollama"
+        if (Test-Path $localOllama) { $parts += $localOllama }
+    }
+    if (Test-Path "C:\Program Files\Ollama") {
+        $parts += "C:\Program Files\Ollama"
+    }
+    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    if ($machinePath) { $parts += $machinePath.Split(";") }
+    if ($userPath) { $parts += $userPath.Split(";") }
+    if ($env:Path) { $parts += $env:Path.Split(";") }
+    $seen = @{}
+    $unique = @()
+    foreach ($p in $parts) {
+        $trimmed = [string]$p
+        $trimmed = $trimmed.Trim()
+        if ($trimmed) {
+            $key = $trimmed.ToLowerInvariant()
+            if (-not $seen.ContainsKey($key)) {
+                $seen[$key] = $true
+                $unique += $trimmed
+            }
+        }
+    }
+    $env:Path = ($unique -join ";")
+}
+
 function Install-OllamaIfNeeded {
     $exe = Resolve-OllamaExecutable
     if ($exe) {
+        $dir = Split-Path -Parent $exe
+        if ($dir -and ($env:Path -notlike "*$dir*")) {
+            $env:Path = "$dir;$env:Path"
+        }
         return $exe
     }
     if ($SkipOllamaInstall) {
@@ -231,6 +265,7 @@ function Install-OllamaIfNeeded {
     if ($winget) {
         Write-Host "Attempting install via winget (Ollama.Ollama)..." -ForegroundColor Gray
         $wCode = Invoke-NativeCommand -FilePath $winget.Source -Arguments @("install", "--id", "Ollama.Ollama", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements")
+        Refresh-SessionPath
         if ($wCode -eq 0 -or (Resolve-OllamaExecutable)) {
             $installed = $true
         }
@@ -241,6 +276,7 @@ function Install-OllamaIfNeeded {
         if ($choco) {
             Write-Host "Attempting install via Chocolatey (ollama)..." -ForegroundColor Gray
             $cCode = Invoke-NativeCommand -FilePath $choco.Source -Arguments @("install", "ollama", "-y")
+            Refresh-SessionPath
             if ($cCode -eq 0 -or (Resolve-OllamaExecutable)) {
                 $installed = $true
             }
@@ -254,7 +290,15 @@ function Install-OllamaIfNeeded {
         try {
             Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath -UseBasicParsing
             $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
-            if ($proc.ExitCode -eq 0 -or (Resolve-OllamaExecutable)) {
+            for ($w = 0; $w -lt 10; $w++) {
+                Refresh-SessionPath
+                if (Resolve-OllamaExecutable) {
+                    $installed = $true
+                    break
+                }
+                Start-Sleep -Seconds 1
+            }
+            if ($proc.ExitCode -eq 0 -and (Resolve-OllamaExecutable)) {
                 $installed = $true
             }
         } catch {
@@ -266,18 +310,30 @@ function Install-OllamaIfNeeded {
         }
     }
 
-    # Refresh PATH in current session
-    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-    $env:Path = "$machinePath;$userPath"
-
+    Refresh-SessionPath
     $exe = Resolve-OllamaExecutable
     if (-not $exe) {
-        Write-Host "[WARN] Ollama binary still not found on PATH after install attempt." -ForegroundColor Yellow
+        Write-Host "[WARN] Ollama binary still not found on PATH after install attempt. Install from https://ollama.com/download if needed." -ForegroundColor Yellow
     } else {
+        $dir = Split-Path -Parent $exe
+        if ($dir -and ($env:Path -notlike "*$dir*")) {
+            $env:Path = "$dir;$env:Path"
+        }
         Write-Host "Ollama installed at: $exe" -ForegroundColor Green
     }
     return $exe
+}
+
+function Test-OllamaEndpoint {
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2
+        if ($resp.StatusCode -eq 200) {
+            return $true
+        }
+    } catch {
+        return $false
+    }
+    return $false
 }
 
 function Ensure-OllamaRunning {
@@ -285,13 +341,13 @@ function Ensure-OllamaRunning {
     if ($DryRun) {
         return $true
     }
-    try {
-        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2
-        if ($resp.StatusCode -eq 200) {
-            return $true
-        }
-    } catch {
-        # Not running yet
+    if (Test-OllamaEndpoint) {
+        return $true
+    }
+    # Allow tray app spawned by installer a moment to bind port 11434 before spawning serve
+    Start-Sleep -Seconds 2
+    if (Test-OllamaEndpoint) {
+        return $true
     }
 
     if (-not $OllamaExe -or -not (Test-Path $OllamaExe)) {
@@ -302,17 +358,12 @@ function Ensure-OllamaRunning {
     Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden
     for ($i = 0; $i -lt 25; $i++) {
         Start-Sleep -Seconds 1
-        try {
-            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2
-            if ($resp.StatusCode -eq 200) {
-                Write-Host "Ollama daemon is ready on http://127.0.0.1:11434" -ForegroundColor Green
-                return $true
-            }
-        } catch {
-            # Continue waiting
+        if (Test-OllamaEndpoint) {
+            Write-Host "Ollama daemon is ready on http://127.0.0.1:11434" -ForegroundColor Green
+            return $true
         }
     }
-    Write-Host "[WARN] Timed out waiting for Ollama API on port 11434." -ForegroundColor Yellow
+    Write-Host "[WARN] Timed out waiting for Ollama API on http://127.0.0.1:11434. Open the Ollama app or run 'ollama serve' before downloading models." -ForegroundColor Yellow
     return $false
 }
 

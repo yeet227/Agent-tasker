@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
 import httpx
@@ -23,7 +24,44 @@ from agent_tasker.config import Settings
 from agent_tasker.database import SQLiteStateStore
 
 _BUILD_RE = re.compile(r"(?:\d+\.\d+\.)?(\d{4,6})")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 _ENV_LOCK = threading.Lock()
+
+
+def candidate_ollama_urls(base_url: str) -> list[str]:
+    """Return candidate Ollama base URLs, adding 127.0.0.1 fallback when localhost is configured."""
+    clean = (base_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    if not clean:
+        clean = "http://127.0.0.1:11434"
+    urls: list[str] = [clean]
+    try:
+        parsed = urlparse(clean)
+        if parsed.hostname and parsed.hostname.lower() == "localhost":
+            port_part = f":{parsed.port}" if parsed.port else ""
+            ipv4_url = urlunparse(parsed._replace(netloc=f"127.0.0.1{port_part}")).rstrip("/")
+            if ipv4_url not in urls:
+                urls.append(ipv4_url)
+    except Exception:
+        pass
+    return urls
+
+
+def normalize_model_matches(target: str, installed_set: set[str]) -> bool:
+    """Match Ollama model tags across omitted or explicit ':latest' suffixes."""
+    t = (target or "").strip()
+    if not t:
+        return False
+    if t in installed_set or f"{t}:latest" in installed_set:
+        return True
+    t_base = t[:-7] if t.endswith(":latest") else t
+    for item in installed_set:
+        item_clean = item.strip()
+        item_base = item_clean[:-7] if item_clean.endswith(":latest") else item_clean
+        if item_base == t_base and (t == item_clean or t.endswith(":latest") or item_clean.endswith(":latest")):
+            return True
+    return False
+
 
 MODEL_CATALOG: list[dict[str, Any]] = [
     {
@@ -487,6 +525,39 @@ class LocalModelManager:
         self._hw_lock = threading.Lock()
         self._hw_cache: dict[str, Any] | None = None
         self._hw_cache_ts: float = 0.0
+        self._pull_lock = threading.Lock()
+        self._pull_state: dict[str, Any] = {
+            "active": False,
+            "mode": "idle",
+            "model": None,
+            "pack_models": [],
+            "pack_index": 0,
+            "pack_total": 0,
+            "status": "idle",
+            "percent": 0.0,
+            "completed_mb": 0.0,
+            "total_mb": 0.0,
+            "error": None,
+            "results": [],
+            "updated_at": None,
+        }
+        self._active_pull_task: asyncio.Task[Any] | None = None
+
+    def get_pull_progress(self) -> dict[str, Any]:
+        with self._pull_lock:
+            snap = dict(self._pull_state)
+            snap["pack_models"] = list(self._pull_state.get("pack_models", []))
+            snap["results"] = [dict(r) for r in self._pull_state.get("results", [])]
+            return snap
+
+    def _update_pull_state(self, **updates: Any) -> dict[str, Any]:
+        with self._pull_lock:
+            self._pull_state.update(updates)
+            self._pull_state["updated_at"] = time.time()
+            snap = dict(self._pull_state)
+            snap["pack_models"] = list(self._pull_state.get("pack_models", []))
+            snap["results"] = [dict(r) for r in self._pull_state.get("results", [])]
+            return snap
 
     def _has_custom_probes(self) -> bool:
         return any(
@@ -689,21 +760,31 @@ class LocalModelManager:
         base_url = self.settings.ollama_base_url.rstrip("/")
         running = False
         installed: list[str] = []
+        reachable_url: str | None = None
 
         close_client = False
         client = self._http_client
         if client is None:
-            client = httpx.AsyncClient(timeout=4.0)
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=1.5, read=3.0, write=2.0, pool=2.0)
+            )
             close_client = True
+        urls_to_try = candidate_ollama_urls(base_url)
 
         try:
-            resp = await client.get(f"{base_url}/api/tags")
-            if resp.status_code == 200:
-                running = True
-                data = resp.json()
-                installed = [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
-        except Exception:
-            running = False
+            for url in urls_to_try:
+                try:
+                    resp = await client.get(f"{url}/api/tags")
+                    if resp.status_code == 200:
+                        running = True
+                        reachable_url = url
+                        data = resp.json()
+                        installed = [
+                            str(m.get("name", "")) for m in data.get("models", []) if m.get("name")
+                        ]
+                        break
+                except Exception:
+                    continue
         finally:
             if close_client:
                 await client.aclose()
@@ -711,37 +792,153 @@ class LocalModelManager:
         return {
             "binary_found": binary_path is not None,
             "binary_path": binary_path,
-            "base_url": base_url,
+            "base_url": reachable_url or base_url,
+            "reachable_url": reachable_url,
             "running": running,
             "installed_models": installed,
         }
 
+    async def ensure_ollama_running(self, *, wait_seconds: float = 20.0) -> dict[str, Any]:
+        """Ensure local Ollama daemon is listening; starts `ollama serve` in background if binary exists."""
+        status = await self.get_ollama_status()
+        if status["running"]:
+            return {**status, "started_now": False}
+        if self._http_client is not None:
+            return {**status, "started_now": False}
+        binary_path = status.get("binary_path")
+        if not binary_path:
+            return {**status, "started_now": False}
+
+        try:
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "stdin": subprocess.DEVNULL,
+            }
+            if platform.system() == "Windows":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            subprocess.Popen([binary_path, "serve"], **popen_kwargs)
+        except Exception as exc:
+            return {**status, "started_now": False, "start_error": str(exc)}
+
+        deadline = time.monotonic() + max(1.0, float(wait_seconds))
+        latest = status
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            latest = await self.get_ollama_status()
+            if latest["running"]:
+                if self.store is not None:
+                    self.store.add_log(
+                        level="INFO",
+                        event_type="OLLAMA_DAEMON_STARTED",
+                        message=f"Started local Ollama daemon at {latest['base_url']}",
+                        worker_id="model-manager",
+                    )
+                return {**latest, "started_now": True}
+        return {**latest, "started_now": False}
+
     async def get_catalog_with_status(self) -> dict[str, Any]:
-        hw = self.detect_hardware_profile()
+        hw = await asyncio.to_thread(self.detect_hardware_profile)
         ollama = await self.get_ollama_status()
-        installed_set = set(ollama["installed_models"])
-        # Handle tag normalization (e.g. "llama3.2:3b" matches "llama3.2:3b")
+        installed_list = list(ollama["installed_models"])
+        installed_set = set(installed_list)
         catalog_items = []
+        catalog_names = {entry["name"] for entry in MODEL_CATALOG}
         for entry in MODEL_CATALOG:
             item = dict(entry)
-            item["installed"] = entry["name"] in installed_set or f"{entry['name']}:latest" in installed_set
+            item["installed"] = normalize_model_matches(entry["name"], installed_set)
             item["fits_hardware"] = self._model_fits_hardware(entry, hw)
             catalog_items.append(item)
+
+        custom_installed_models = [
+            name
+            for name in installed_list
+            if not normalize_model_matches(name, catalog_names)
+        ]
 
         return {
             "hardware": hw,
             "ollama": ollama,
             "tiers": HARDWARE_TIERS,
             "catalog": catalog_items,
+            "custom_installed_models": custom_installed_models,
             "active_primary_model": self.settings.ollama_model,
             "active_fast_model": self.settings.ollama_fast_model,
             "active_tier": self.settings.model_tier,
             "recommended_plan": self.build_install_plan(
                 tier=self.settings.model_tier, mode="pack", hardware=hw
             ),
+            "pull_progress": self.get_pull_progress(),
         }
 
-    async def pull_model(self, model_name: str, *, dry_run: bool = False) -> dict[str, Any]:
+    def _run_cli_pull_sync(
+        self,
+        binary: str,
+        model_name: str,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> tuple[int, str]:
+        proc = subprocess.Popen(
+            [binary, "pull", model_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        output_tail: list[str] = []
+        buf: list[str] = []
+        assert proc.stdout is not None
+        try:
+            while True:
+                ch = proc.stdout.read(1)
+                if not ch:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if ch in ("\r", "\n"):
+                    raw_line = "".join(buf).strip()
+                    buf.clear()
+                    if not raw_line:
+                        continue
+                    clean_line = _ANSI_RE.sub("", raw_line).strip()
+                    if clean_line:
+                        output_tail.append(clean_line)
+                        if len(output_tail) > 25:
+                            output_tail.pop(0)
+                        updates: dict[str, Any] = {"status": clean_line[:120]}
+                        m = _PCT_RE.search(clean_line)
+                        if m:
+                            updates["percent"] = round(min(100.0, float(m.group(1))), 1)
+                        snap = self._update_pull_state(**updates)
+                        if progress_callback is not None:
+                            try:
+                                progress_callback(snap)
+                            except Exception:
+                                pass
+                else:
+                    buf.append(ch)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        rc = proc.wait()
+        return rc, "\n".join(output_tail)
+
+    async def pull_model(
+        self,
+        model_name: str,
+        *,
+        dry_run: bool = False,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+        auto_start_ollama: bool = True,
+        _manage_active_flag: bool = True,
+    ) -> dict[str, Any]:
         if dry_run:
             return {
                 "model": model_name,
@@ -750,109 +947,204 @@ class LocalModelManager:
                 "message": f"Planned pull for '{model_name}' via Ollama.",
             }
 
-        if self.store is not None:
-            self.store.add_log(
-                level="INFO",
-                event_type="MODEL_PULL_STARTED",
-                message=f"Pulling local AI model '{model_name}' via Ollama",
-                worker_id="model-manager",
-                metadata={"model": model_name},
+        if _manage_active_flag:
+            snap = self._update_pull_state(
+                active=True,
+                mode="single",
+                model=model_name,
+                pack_models=[model_name],
+                pack_index=1,
+                pack_total=1,
+                status="starting",
+                percent=0.0,
+                completed_mb=0.0,
+                total_mb=0.0,
+                error=None,
+                results=[],
             )
+        else:
+            snap = self._update_pull_state(
+                model=model_name,
+                status="starting",
+                percent=0.0,
+                completed_mb=0.0,
+                total_mb=0.0,
+                error=None,
+            )
+        if progress_callback is not None:
+            try:
+                progress_callback(snap)
+            except Exception:
+                pass
 
-        base_url = self.settings.ollama_base_url.rstrip("/")
-        close_client = False
-        client = self._http_client
-        if client is None:
-            client = httpx.AsyncClient(timeout=600.0)
-            close_client = True
-
-        http_err = ""
         try:
-            resp = await client.post(
-                f"{base_url}/api/pull",
-                json={"name": model_name, "stream": False},
-            )
-            if resp.status_code == 200:
-                stream_error: str | None = None
-                body_text = (resp.text or "").strip()
-                if body_text:
-                    for raw_line in body_text.splitlines():
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            parsed = json.loads(line)
-                            if isinstance(parsed, dict) and parsed.get("error"):
-                                stream_error = str(parsed["error"])
-                                break
-                        except ValueError:
-                            continue
-                if stream_error:
-                    http_err = stream_error
-                else:
-                    if self.store is not None:
-                        self.store.add_log(
-                            level="INFO",
-                            event_type="MODEL_PULL_COMPLETED",
-                            message=f"Successfully installed local AI model '{model_name}'",
-                            worker_id="model-manager",
-                            metadata={"model": model_name},
-                        )
-                    return {
-                        "model": model_name,
-                        "status": "INSTALLED",
-                        "method": "ollama_http_api",
-                        "message": f"Model '{model_name}' installed cleanly.",
-                    }
-            else:
-                http_err = f"HTTP {resp.status_code}"
-        except Exception as exc:
-            http_err = str(exc)
-        finally:
-            if close_client:
-                await client.aclose()
+            if self.store is not None:
+                self.store.add_log(
+                    level="INFO",
+                    event_type="MODEL_PULL_STARTED",
+                    message=f"Pulling local AI model '{model_name}' via Ollama",
+                    worker_id="model-manager",
+                    metadata={"model": model_name},
+                )
 
-        # Fallback to ollama CLI if HTTP endpoint failed/errored while binary exists
-        binary = self.find_ollama_binary()
-        if binary:
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                [binary, "pull", model_name],
-                capture_output=True,
-                text=True,
-                timeout=900,
-                check=False,
-            )
-            if proc.returncode == 0:
+            if auto_start_ollama and self._http_client is None:
+                await self.ensure_ollama_running(wait_seconds=15.0)
+
+            base_url = self.settings.ollama_base_url.rstrip("/")
+            close_client = False
+            client = self._http_client
+            if client is None:
+                client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+                )
+                close_client = True
+            urls_to_try = candidate_ollama_urls(base_url)
+
+            http_err = ""
+            api_returned_error: str | None = None
+            http_succeeded = False
+            try:
+                for url in urls_to_try:
+                    try:
+                        async with client.stream(
+                            "POST",
+                            f"{url}/api/pull",
+                            json={"name": model_name, "stream": True},
+                        ) as resp:
+                            if resp.status_code != 200:
+                                http_err = f"HTTP {resp.status_code}"
+                                continue
+                            stream_error: str | None = None
+                            async for raw_line in resp.aiter_lines():
+                                line = (raw_line or "").strip()
+                                if not line:
+                                    continue
+                                try:
+                                    parsed = json.loads(line)
+                                except ValueError:
+                                    continue
+                                if not isinstance(parsed, dict):
+                                    continue
+                                if parsed.get("error"):
+                                    stream_error = str(parsed["error"])
+                                    break
+                                status_txt = str(parsed.get("status") or "downloading")
+                                completed = float(parsed.get("completed") or 0.0)
+                                total = float(parsed.get("total") or 0.0)
+                                completed_mb = round(completed / (1024.0 * 1024.0), 1)
+                                total_mb = round(total / (1024.0 * 1024.0), 1)
+                                pct = (
+                                    round(min(100.0, (completed / total) * 100.0), 1)
+                                    if total > 0
+                                    else (100.0 if status_txt == "success" else 0.0)
+                                )
+                                snap = self._update_pull_state(
+                                    model=model_name,
+                                    status=status_txt,
+                                    percent=pct,
+                                    completed_mb=completed_mb,
+                                    total_mb=total_mb,
+                                )
+                                if progress_callback is not None:
+                                    try:
+                                        progress_callback(snap)
+                                    except Exception:
+                                        pass
+                            if stream_error:
+                                api_returned_error = stream_error
+                                http_err = stream_error
+                            else:
+                                http_succeeded = True
+                            break
+                    except Exception as exc:
+                        http_err = str(exc)
+                        continue
+            finally:
+                if close_client:
+                    await client.aclose()
+
+            if http_succeeded:
+                snap = self._update_pull_state(
+                    model=model_name,
+                    status="success",
+                    percent=100.0,
+                    error=None,
+                )
+                if progress_callback is not None:
+                    try:
+                        progress_callback(snap)
+                    except Exception:
+                        pass
                 if self.store is not None:
                     self.store.add_log(
                         level="INFO",
                         event_type="MODEL_PULL_COMPLETED",
-                        message=f"Successfully installed '{model_name}' via Ollama CLI",
+                        message=f"Successfully installed local AI model '{model_name}'",
                         worker_id="model-manager",
                         metadata={"model": model_name},
                     )
                 return {
                     "model": model_name,
                     "status": "INSTALLED",
-                    "method": "ollama_cli",
-                    "message": f"Model '{model_name}' installed via Ollama CLI.",
+                    "method": "ollama_http_api",
+                    "message": f"Model '{model_name}' installed cleanly.",
                 }
-            http_err = (proc.stderr or proc.stdout or http_err).strip()
 
-        if self.store is not None:
-            self.store.add_log(
-                level="WARNING",
-                event_type="MODEL_PULL_FAILED",
-                message=f"Could not pull '{model_name}': {http_err}",
-                worker_id="model-manager",
-                metadata={"model": model_name, "error": http_err},
+            # Fallback to ollama CLI only if transport/status failed (not explicit manifest error)
+            binary = self.find_ollama_binary()
+            if api_returned_error is None and binary:
+                rc, tail = await asyncio.to_thread(
+                    self._run_cli_pull_sync, binary, model_name, progress_callback
+                )
+                if rc == 0:
+                    snap = self._update_pull_state(
+                        model=model_name,
+                        status="success",
+                        percent=100.0,
+                        error=None,
+                    )
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(snap)
+                        except Exception:
+                            pass
+                    if self.store is not None:
+                        self.store.add_log(
+                            level="INFO",
+                            event_type="MODEL_PULL_COMPLETED",
+                            message=f"Successfully installed '{model_name}' via Ollama CLI",
+                            worker_id="model-manager",
+                            metadata={"model": model_name},
+                        )
+                    return {
+                        "model": model_name,
+                        "status": "INSTALLED",
+                        "method": "ollama_cli",
+                        "message": f"Model '{model_name}' installed via Ollama CLI.",
+                    }
+                http_err = tail.strip() or http_err or f"CLI exited with code {rc}"
+
+            self._update_pull_state(
+                model=model_name,
+                status="failed",
+                error=http_err or "Ollama unavailable",
             )
-        return {
-            "model": model_name,
-            "status": "FAILED",
-            "message": f"Ollama unavailable or pull failed for '{model_name}': {http_err}",
-        }
+            if self.store is not None:
+                self.store.add_log(
+                    level="WARNING",
+                    event_type="MODEL_PULL_FAILED",
+                    message=f"Could not pull '{model_name}': {http_err}",
+                    worker_id="model-manager",
+                    metadata={"model": model_name, "error": http_err},
+                )
+            return {
+                "model": model_name,
+                "status": "FAILED",
+                "message": f"Ollama unavailable or pull failed for '{model_name}': {http_err}",
+            }
+        finally:
+            if _manage_active_flag:
+                self._update_pull_state(active=False)
 
     def set_active_models(
         self,
@@ -902,27 +1194,22 @@ class LocalModelManager:
         update_env: bool = True,
         env_path: Path | str = ".env",
         dry_run: bool = False,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        hw = self.detect_hardware_profile()
+        hw = await asyncio.to_thread(self.detect_hardware_profile)
         plan = self.build_install_plan(tier=tier, mode=mode, hardware=hw)
-        ollama = await self.get_ollama_status()
+
+        if not dry_run and self._http_client is None:
+            ollama = await self.ensure_ollama_running(wait_seconds=15.0)
+        else:
+            ollama = await self.get_ollama_status()
         installed_set = set(ollama["installed_models"])
 
-        results: list[dict[str, Any]] = []
-        for model_name in plan["models_to_install"]:
-            if not dry_run and model_name in installed_set:
-                results.append(
-                    {
-                        "model": model_name,
-                        "status": "ALREADY_INSTALLED",
-                        "message": f"'{model_name}' already present in local Ollama store.",
-                    }
-                )
-            else:
-                res = await self.pull_model(model_name, dry_run=dry_run)
-                results.append(res)
-
         if dry_run:
+            results = [
+                await self.pull_model(model_name, dry_run=True)
+                for model_name in plan["models_to_install"]
+            ]
             return {
                 "hardware": hw,
                 "plan": plan,
@@ -933,35 +1220,144 @@ class LocalModelManager:
                 "env_updated": False,
             }
 
-        ready_models = [
-            r["model"] for r in results if r.get("status") in {"INSTALLED", "ALREADY_INSTALLED"}
+        planned_models = list(plan["models_to_install"])
+        already_installed = [
+            m for m in planned_models if normalize_model_matches(m, installed_set)
         ]
-        if ready_models:
-            chosen_primary = (
-                plan["primary_model"]
-                if plan["primary_model"] in ready_models
-                else ready_models[0]
-            )
-            chosen_fast = (
-                plan["fast_model"]
-                if plan["fast_model"] in ready_models
-                else next((m for m in ready_models if m != chosen_primary), chosen_primary)
-            )
-            env_state = self.set_active_models(
-                primary_model=chosen_primary,
-                fast_model=chosen_fast,
-                model_tier=plan["resolved_tier"],
-                recommended_workers=plan["recommended_workers"],
-                update_env=update_env,
-                env_path=env_path,
-            )
-            active_primary = env_state["active_primary_model"]
-            active_fast = env_state["active_fast_model"]
-            env_updated = env_state["env_updated"]
-        else:
-            active_primary = self.settings.ollama_model
-            active_fast = self.settings.ollama_fast_model
-            env_updated = False
+        # Pull smallest missing models first so a fast usable model completes quickly
+        missing_models = sorted(
+            [m for m in planned_models if m not in already_installed],
+            key=lambda m: float(_MODEL_BY_NAME.get(m, {}).get("size_gb", 99.0)),
+        )
+        execution_order = already_installed + missing_models
+
+        results_by_model: dict[str, dict[str, Any]] = {}
+        self._update_pull_state(
+            active=True,
+            mode="pack",
+            model=execution_order[0] if execution_order else None,
+            pack_models=execution_order,
+            pack_index=0,
+            pack_total=len(execution_order),
+            status="starting",
+            percent=0.0,
+            completed_mb=0.0,
+            total_mb=0.0,
+            error=None,
+            results=[],
+        )
+
+        env_updated_any = False
+        try:
+            for idx, model_name in enumerate(execution_order, start=1):
+                if model_name in already_installed:
+                    res = {
+                        "model": model_name,
+                        "status": "ALREADY_INSTALLED",
+                        "message": f"'{model_name}' already present in local Ollama store.",
+                    }
+                    results_by_model[model_name] = res
+                    snap = self._update_pull_state(
+                        model=model_name,
+                        pack_index=idx,
+                        status="already_installed",
+                        percent=100.0,
+                        results=list(results_by_model.values()),
+                    )
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(snap)
+                        except Exception:
+                            pass
+                else:
+                    self._update_pull_state(pack_index=idx, model=model_name)
+                    res = await self.pull_model(
+                        model_name,
+                        dry_run=False,
+                        progress_callback=progress_callback,
+                        auto_start_ollama=False,
+                        _manage_active_flag=False,
+                    )
+                    results_by_model[model_name] = res
+                    self._update_pull_state(results=list(results_by_model.values()))
+
+                # Persist best available model immediately as downloads succeed
+                if res.get("status") in {"INSTALLED", "ALREADY_INSTALLED"} and update_env:
+                    current_ready = [
+                        m
+                        for m in planned_models
+                        if results_by_model.get(m, {}).get("status")
+                        in {"INSTALLED", "ALREADY_INSTALLED"}
+                    ]
+                    if current_ready:
+                        inc_primary = (
+                            plan["primary_model"]
+                            if plan["primary_model"] in current_ready
+                            else max(
+                                current_ready,
+                                key=lambda m: float(_MODEL_BY_NAME.get(m, {}).get("size_gb", 0.0)),
+                            )
+                        )
+                        inc_fast = (
+                            plan["fast_model"]
+                            if plan["fast_model"] in current_ready
+                            else next(
+                                (m for m in reversed(current_ready) if m != inc_primary),
+                                inc_primary,
+                            )
+                        )
+                        self.set_active_models(
+                            primary_model=inc_primary,
+                            fast_model=inc_fast,
+                            model_tier=plan["resolved_tier"],
+                            recommended_workers=plan["recommended_workers"],
+                            update_env=True,
+                            env_path=env_path,
+                        )
+                        env_updated_any = True
+
+            results = [results_by_model[m] for m in planned_models if m in results_by_model]
+            ready_models = [
+                r["model"]
+                for r in results
+                if r.get("status") in {"INSTALLED", "ALREADY_INSTALLED"}
+            ]
+            if ready_models:
+                chosen_primary = (
+                    plan["primary_model"]
+                    if plan["primary_model"] in ready_models
+                    else max(
+                        ready_models,
+                        key=lambda m: float(_MODEL_BY_NAME.get(m, {}).get("size_gb", 0.0)),
+                    )
+                )
+                chosen_fast = (
+                    plan["fast_model"]
+                    if plan["fast_model"] in ready_models
+                    else next((m for m in ready_models if m != chosen_primary), chosen_primary)
+                )
+                env_state = self.set_active_models(
+                    primary_model=chosen_primary,
+                    fast_model=chosen_fast,
+                    model_tier=plan["resolved_tier"],
+                    recommended_workers=plan["recommended_workers"],
+                    update_env=update_env,
+                    env_path=env_path,
+                )
+                active_primary = env_state["active_primary_model"]
+                active_fast = env_state["active_fast_model"]
+                env_updated = env_state["env_updated"] or env_updated_any
+            else:
+                active_primary = self.settings.ollama_model
+                active_fast = self.settings.ollama_fast_model
+                env_updated = False
+                last_err = next(
+                    (r.get("message") for r in results if r.get("status") == "FAILED"),
+                    "No models could be installed.",
+                )
+                self._update_pull_state(status="failed", error=str(last_err))
+        finally:
+            self._update_pull_state(active=False)
 
         return {
             "hardware": hw,
