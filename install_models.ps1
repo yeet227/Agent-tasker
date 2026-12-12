@@ -12,6 +12,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 # Ensure TLS 1.2 on Windows 10 PowerShell 5.1 for HTTPS downloads
 try {

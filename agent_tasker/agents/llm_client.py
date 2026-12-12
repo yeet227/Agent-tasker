@@ -149,19 +149,34 @@ class LLMClient:
                         last_err = str(exc)
                         continue
 
+                    body_error = ""
                     if resp.status_code == 200:
-                        text = str(resp.json().get("message", {}).get("content", "")).strip()
-                        return {
-                            "ok": True,
-                            "content": text,
-                            "provider": "ollama",
-                            "model": target_model,
-                            "fallback_model_used": False,
-                            "error": None,
-                        }
+                        body = resp.json()
+                        if isinstance(body, dict) and body.get("error"):
+                            body_error = str(body["error"])
+                        else:
+                            text = str((body or {}).get("message", {}).get("content", "")).strip()
+                            if text:
+                                return {
+                                    "ok": True,
+                                    "content": text,
+                                    "provider": "ollama",
+                                    "model": target_model,
+                                    "fallback_model_used": False,
+                                    "error": None,
+                                }
+                            return {
+                                "ok": False,
+                                "content": "",
+                                "provider": "ollama",
+                                "model": target_model,
+                                "fallback_model_used": False,
+                                "error": f"Model '{target_model}' returned an empty response.",
+                            }
 
                     # If configured/requested model is missing locally, resolve an installed Ollama model
-                    if resp.status_code == 404 or "not found" in (resp.text or "").lower():
+                    err_probe = body_error or (resp.text or "")
+                    if resp.status_code == 404 or "not found" in err_probe.lower():
                         installed = await self._get_installed_ollama_models(client, url)
                         resolved = _pick_installed_model(
                             target_model, self.settings.ollama_fast_model, installed
@@ -177,17 +192,28 @@ class LLMClient:
                                     },
                                 )
                                 if retry_resp.status_code == 200:
+                                    retry_body = retry_resp.json()
+                                    if isinstance(retry_body, dict) and retry_body.get("error"):
+                                        return {
+                                            "ok": False,
+                                            "content": "",
+                                            "provider": "ollama",
+                                            "model": resolved,
+                                            "fallback_model_used": True,
+                                            "error": str(retry_body["error"]),
+                                        }
                                     text = str(
-                                        retry_resp.json().get("message", {}).get("content", "")
+                                        (retry_body or {}).get("message", {}).get("content", "")
                                     ).strip()
-                                    return {
-                                        "ok": True,
-                                        "content": text,
-                                        "provider": "ollama",
-                                        "model": resolved,
-                                        "fallback_model_used": True,
-                                        "error": None,
-                                    }
+                                    if text:
+                                        return {
+                                            "ok": True,
+                                            "content": text,
+                                            "provider": "ollama",
+                                            "model": resolved,
+                                            "fallback_model_used": True,
+                                            "error": None,
+                                        }
                             except Exception as exc:
                                 last_err = str(exc)
                                 break
@@ -202,6 +228,16 @@ class LLMClient:
                                 + (f" (installed: {', '.join(installed)})" if installed else " and no local models are installed yet")
                                 + ". Open the 'Local AI Models' tab to pull a model."
                             ),
+                        }
+
+                    if body_error:
+                        return {
+                            "ok": False,
+                            "content": "",
+                            "provider": "ollama",
+                            "model": target_model,
+                            "fallback_model_used": False,
+                            "error": f"Ollama error: {body_error}",
                         }
 
                     return {

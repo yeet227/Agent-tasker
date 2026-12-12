@@ -1,5 +1,7 @@
 @echo off
 setlocal
+set PYTHONUTF8=1
+set PYTHONIOENCODING=utf-8
 title Agent-Tasker - Local Multi-Agent Assistant (Windows 10 & Windows 11)
 where pwsh >nul 2>nul
 if %errorlevel%==0 (

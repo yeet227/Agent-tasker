@@ -15,6 +15,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 # Ensure TLS 1.2 on Windows 10 PowerShell 5.1
 try {
@@ -190,6 +192,31 @@ function Find-NpmCommand {
     return $null
 }
 
+function Test-FrontendBuildStale {
+    param([string]$FrontendDir, [string]$DistIndex)
+    if (-not (Test-Path $DistIndex)) { return $true }
+    try {
+        $distTime = (Get-Item $DistIndex).LastWriteTimeUtc
+        $roots = @(
+            (Join-Path $FrontendDir "index.html"),
+            (Join-Path $FrontendDir "package.json")
+        )
+        foreach ($f in $roots) {
+            if ((Test-Path $f) -and ((Get-Item $f).LastWriteTimeUtc -gt $distTime)) {
+                return $true
+            }
+        }
+        $srcDir = Join-Path $FrontendDir "src"
+        if (Test-Path $srcDir) {
+            $newer = Get-ChildItem -Path $srcDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -gt $distTime } | Select-Object -First 1
+            if ($newer) { return $true }
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
 Push-Location $PSScriptRoot
 try {
 $winInfo = Get-WindowsProfile
@@ -291,7 +318,7 @@ if (-not $SkipModels) {
             & $modelScript @modelParams
         } catch {
             Write-Host ("[WARN] Model provisioning encountered an error: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
-            Write-Host "Continuing to start Web Console — you can finish model downloads in the Local AI Models tab." -ForegroundColor Cyan
+            Write-Host "Continuing to start Web Console - you can finish model downloads in the Local AI Models tab." -ForegroundColor Cyan
         }
     }
 }
@@ -301,7 +328,8 @@ $frontendDir = Join-Path $PSScriptRoot "frontend"
 $frontendDist = Join-Path $frontendDir "dist"
 $frontendIndex = Join-Path $frontendDist "index.html"
 if (Test-Path (Join-Path $frontendDir "package.json")) {
-    if ($ForceRebuildUI -or -not (Test-Path $frontendIndex)) {
+    $needsUiBuild = $ForceRebuildUI -or (Test-FrontendBuildStale -FrontendDir $frontendDir -DistIndex $frontendIndex)
+    if ($needsUiBuild) {
         $npmExe = Find-NpmCommand
         if ($npmExe) {
             Write-Host "Building React + Tailwind Dashboard..." -ForegroundColor Yellow
@@ -320,7 +348,7 @@ if (Test-Path (Join-Path $frontendDir "package.json")) {
                 Pop-Location
             }
         } else {
-            Write-Host ("[INFO] Node.js / npm not found — Agent-Tasker will serve its built-in Web Console automatically at http://{0}:{1} (no Node.js required)." -f $browserHost, $cfgPort) -ForegroundColor Cyan
+            Write-Host ("[INFO] Node.js / npm not found - Agent-Tasker will serve its built-in Web Console automatically at http://{0}:{1} (no Node.js required)." -f $browserHost, $cfgPort) -ForegroundColor Cyan
         }
     }
 }

@@ -120,6 +120,9 @@ export default function AIChatPanel({
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
               >
                 <option value="">Auto ({activePrimary})</option>
+                {selectedChatModel && !installedModels.includes(selectedChatModel) && (
+                  <option value={selectedChatModel}>{selectedChatModel}</option>
+                )}
                 {installedModels.map((m) => (
                   <option key={m} value={m}>
                     {m}

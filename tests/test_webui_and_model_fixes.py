@@ -384,16 +384,24 @@ def test_cli_resolve_bind_and_browser_url_0_0_0_0_and_busy_port() -> None:
 
 
 def test_updated_powershell_scripts_new_fixes_and_ps51_compat() -> None:
-    """Ensure PowerShell fixes (Refresh-SessionPath, Node lookup, --open-browser) stay 100% PS 5.1 compatible."""
+    """Ensure PowerShell fixes stay pure-ASCII and 100% PS 5.1 compatible."""
     start_ps = (REPO_ROOT / "start.ps1").read_text(encoding="utf-8")
     install_ps = (REPO_ROOT / "install_models.ps1").read_text(encoding="utf-8")
+    start_bat = (REPO_ROOT / "start.bat").read_text(encoding="utf-8")
 
     assert "Refresh-SessionPath" in install_ps
     assert "Test-OllamaEndpoint" in install_ps
+    assert "PYTHONUTF8" in install_ps
     assert "Find-NpmCommand" in start_ps
+    assert "Test-FrontendBuildStale" in start_ps
+    assert "PYTHONUTF8" in start_ps
+    assert "PYTHONUTF8=1" in start_bat
     assert r"C:\Program Files\nodejs\npm.cmd" in start_ps
     assert "--open-browser" in start_ps
     assert "[switch]$NoBrowser" in start_ps
+
+    for script_text in (start_ps, install_ps, start_bat):
+        assert all(ord(ch) <= 127 for ch in script_text), "Windows scripts must stay pure ASCII"
 
     for script_text in (start_ps, install_ps):
         assert "SecurityProtocolType]::Tls12" in script_text
@@ -402,3 +410,76 @@ def test_updated_powershell_scripts_new_fixes_and_ps51_compat() -> None:
         assert not re.search(r"(?m)^[^#]*(&&|\|\|)", script_text)
         assert script_text.count("{") == script_text.count("}")
         assert script_text.count("(") == script_text.count(")")
+
+
+@pytest.mark.asyncio
+async def test_truncated_pull_stream_returns_failed(tmp_path: Path) -> None:
+    """An HTTP 200 /api/pull stream ending without status='success' must fail cleanly, not mark INSTALLED."""
+    def truncated_handler(request: httpx.Request) -> httpx.Response:
+        ndjson = "\n".join(
+            [
+                json.dumps({"status": "pulling manifest"}),
+                json.dumps({"status": "downloading", "completed": 3000000, "total": 10000000}),
+            ]
+        )
+        return httpx.Response(200, text=ndjson)
+
+    settings = _isolated_settings(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(truncated_handler)) as client:
+        mgr = LocalModelManager(settings=settings, http_client=client)
+        mgr.find_ollama_binary = lambda: None  # type: ignore[method-assign]
+        res = await mgr.pull_model("llama3.2:3b", auto_start_ollama=False)
+
+    assert res["status"] == "FAILED"
+    assert "ended before completion" in res["message"]
+    assert "ended before completion" in (mgr.get_pull_progress()["error"] or "")
+
+
+def test_incomplete_frontend_dist_falls_back_to_builtin_ui(tmp_path: Path) -> None:
+    """A stale/incomplete frontend/dist with index.html referencing missing /assets/ must serve built-in console."""
+    broken_dist = tmp_path / "broken_dist"
+    broken_dist.mkdir(parents=True, exist_ok=True)
+    (broken_dist / "index.html").write_text(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/missing.js"></script></body></html>',
+        encoding="utf-8",
+    )
+
+    app = create_app(settings=_isolated_settings(tmp_path), frontend_dist_dir=broken_dist)
+    with TestClient(app) as tc:
+        status = tc.get("/api/status")
+        assert status.status_code == 200
+        assert status.json()["ui_mode"] == "builtin_fallback"
+
+        root = tc.get("/")
+        assert root.status_code == 200
+        assert "/api/chat" in root.text
+
+
+@pytest.mark.asyncio
+async def test_llm_client_http_200_error_and_empty_reply_handling(tmp_path: Path) -> None:
+    """HTTP 200 error payloads and empty responses must return ok=False cleanly (and trigger fallback on not-found)."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "llama3.2:3b"}]})
+        if request.url.path == "/api/chat":
+            payload = json.loads(request.content.decode("utf-8"))
+            if payload["model"] == "llama3.1:8b":
+                return httpx.Response(200, json={"error": "model 'llama3.1:8b' not found"})
+            if payload["model"] == "empty:model":
+                return httpx.Response(200, json={"message": {"content": "   "}})
+            return httpx.Response(200, json={"message": {"content": "Fallback ok!"}})
+        return httpx.Response(404)
+
+    settings = _isolated_settings(tmp_path, ollama_model="llama3.1:8b", ollama_fast_model="llama3.2:3b")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        llm = LLMClient(settings=settings, http_client=client)
+        res_fb = await llm.chat([{"role": "user", "content": "Hi"}])
+        assert res_fb["ok"] is True
+        assert res_fb["model"] == "llama3.2:3b"
+        assert res_fb["fallback_model_used"] is True
+
+        res_empty = await llm.chat(
+            [{"role": "user", "content": "Hi"}], model_override="empty:model"
+        )
+        assert res_empty["ok"] is False
+        assert "empty response" in (res_empty["error"] or "")

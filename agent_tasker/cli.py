@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import socket
+import sys
 import threading
 import time
 import webbrowser
@@ -15,6 +16,19 @@ import uvicorn
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+
+
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_configure_utf8_streams()
 
 from agent_tasker.agents.supervisor import SupervisorOrchestrator
 from agent_tasker.config import get_settings
@@ -125,7 +139,7 @@ def serve(
     if shifted:
         lines.insert(
             0,
-            f"[yellow]Port {req_port} was already in use — switched automatically to free port {actual_port}.[/]",
+            f"[yellow]Port {req_port} was already in use - switched automatically to free port {actual_port}.[/]",
         )
     if bind_host in {"0.0.0.0", "::"}:
         lines.append(
@@ -252,7 +266,7 @@ def memory_search(query: str) -> None:
     orchestrator = SupervisorOrchestrator(settings=get_settings())
     hits = orchestrator.knowledge_graph.semantic_search(query, top_k=5)
     for hit in hits:
-        console.print(f"[cyan]{hit['score']:.3f}[/] {hit['title']} — {hit['source_url']}")
+        console.print(f"[cyan]{hit['score']:.3f}[/] {hit['title']} - {hit['source_url']}")
 
 
 @restore_app.command("list")

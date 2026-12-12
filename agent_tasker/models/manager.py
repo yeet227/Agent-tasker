@@ -882,6 +882,9 @@ class LocalModelManager:
         model_name: str,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[int, str]:
+        env = os.environ.copy()
+        if self.settings.ollama_base_url:
+            env["OLLAMA_HOST"] = self.settings.ollama_base_url.strip().rstrip("/")
         proc = subprocess.Popen(
             [binary, "pull", model_name],
             stdout=subprocess.PIPE,
@@ -889,39 +892,47 @@ class LocalModelManager:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
         )
         output_tail: list[str] = []
         buf: list[str] = []
         assert proc.stdout is not None
+
+        def _consume_line(raw_line: str) -> None:
+            clean_line = _ANSI_RE.sub("", raw_line).strip()
+            if not clean_line:
+                return
+            output_tail.append(clean_line)
+            if len(output_tail) > 25:
+                output_tail.pop(0)
+            updates: dict[str, Any] = {"status": clean_line[:120]}
+            m = _PCT_RE.search(clean_line)
+            if m:
+                updates["percent"] = round(min(100.0, float(m.group(1))), 1)
+            snap = self._update_pull_state(**updates)
+            if progress_callback is not None:
+                try:
+                    progress_callback(snap)
+                except Exception:
+                    pass
+
         try:
             while True:
                 ch = proc.stdout.read(1)
                 if not ch:
-                    if proc.poll() is not None:
-                        break
-                    continue
+                    break
                 if ch in ("\r", "\n"):
                     raw_line = "".join(buf).strip()
                     buf.clear()
-                    if not raw_line:
-                        continue
-                    clean_line = _ANSI_RE.sub("", raw_line).strip()
-                    if clean_line:
-                        output_tail.append(clean_line)
-                        if len(output_tail) > 25:
-                            output_tail.pop(0)
-                        updates: dict[str, Any] = {"status": clean_line[:120]}
-                        m = _PCT_RE.search(clean_line)
-                        if m:
-                            updates["percent"] = round(min(100.0, float(m.group(1))), 1)
-                        snap = self._update_pull_state(**updates)
-                        if progress_callback is not None:
-                            try:
-                                progress_callback(snap)
-                            except Exception:
-                                pass
+                    if raw_line:
+                        _consume_line(raw_line)
                 else:
                     buf.append(ch)
+            if buf:
+                trailing = "".join(buf).strip()
+                buf.clear()
+                if trailing:
+                    _consume_line(trailing)
         finally:
             try:
                 proc.stdout.close()
@@ -1015,6 +1026,8 @@ class LocalModelManager:
                                 http_err = f"HTTP {resp.status_code}"
                                 continue
                             stream_error: str | None = None
+                            saw_success = False
+                            last_status = ""
                             async for raw_line in resp.aiter_lines():
                                 line = (raw_line or "").strip()
                                 if not line:
@@ -1036,8 +1049,11 @@ class LocalModelManager:
                                 pct = (
                                     round(min(100.0, (completed / total) * 100.0), 1)
                                     if total > 0
-                                    else (100.0 if status_txt == "success" else 0.0)
+                                    else (100.0 if status_txt.lower() == "success" else 0.0)
                                 )
+                                last_status = f"{status_txt} ({pct}%)"
+                                if status_txt.lower() == "success":
+                                    saw_success = True
                                 snap = self._update_pull_state(
                                     model=model_name,
                                     status=status_txt,
@@ -1053,6 +1069,11 @@ class LocalModelManager:
                             if stream_error:
                                 api_returned_error = stream_error
                                 http_err = stream_error
+                            elif not saw_success:
+                                http_err = (
+                                    f"Pull stream ended before completion "
+                                    f"(last status: {last_status or 'empty response'})"
+                                )
                             else:
                                 http_succeeded = True
                             break

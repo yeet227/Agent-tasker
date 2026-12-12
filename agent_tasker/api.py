@@ -52,6 +52,8 @@ class StrictMimeStaticFiles(StaticFiles):
 
     async def get_response(self, path: str, scope: Any) -> Any:
         response = await super().get_response(path, scope)
+        if getattr(response, "status_code", 200) != 200:
+            return response
         ext = Path(path).suffix.lower()
         mime = _WEB_MIME_OVERRIDES.get(ext)
         if mime:
@@ -63,6 +65,24 @@ class StrictMimeStaticFiles(StaticFiles):
             response.headers["content-type"] = ct
             response.media_type = mime
         return response
+
+
+def _is_valid_react_dist(frontend_dist: Path) -> bool:
+    """Verify frontend/dist has both non-empty index.html and compiled JS asset bundles."""
+    index_html = frontend_dist / "index.html"
+    if not index_html.exists() or not index_html.is_file():
+        return False
+    try:
+        html = index_html.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if not html.strip():
+        return False
+    if "/assets/" in html:
+        assets_dir = frontend_dist / "assets"
+        if not assets_dir.exists() or not any(assets_dir.glob("*.js")):
+            return False
+    return True
 
 
 class CreateTaskRequest(BaseModel):
@@ -160,7 +180,7 @@ def create_app(
         else (Path(__file__).resolve().parent.parent / "frontend" / "dist")
     )
     index_html = frontend_dist / "index.html"
-    ui_mode = "react_dist" if index_html.exists() else "builtin_fallback"
+    ui_mode = "react_dist" if _is_valid_react_dist(frontend_dist) else "builtin_fallback"
 
     orchestrator = SupervisorOrchestrator(settings=cfg)
     inbox_watcher = InboxFolderWatcher(
@@ -676,6 +696,19 @@ def create_app(
             model_override=payload.model,
             system_prompt=system_prompt,
         )
+        if (
+            not res.get("ok")
+            and cfg.llm_provider == "ollama"
+            and orchestrator.llm._http_client is None
+            and "not reachable" in str(res.get("error") or "").lower()
+        ):
+            started = await orchestrator.model_manager.ensure_ollama_running(wait_seconds=8.0)
+            if started.get("running"):
+                res = await orchestrator.llm.chat(
+                    messages,
+                    model_override=payload.model,
+                    system_prompt=system_prompt,
+                )
         safe_reply = orchestrator.credential_proxy.redact_secrets(str(res.get("content") or ""))
         orchestrator.store.add_log(
             level="INFO" if res.get("ok") else "WARNING",
@@ -720,8 +753,8 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Serve built React + Tailwind UI if present, otherwise built-in zero-dependency Web Console
-    if index_html.exists():
+    # Serve built React + Tailwind UI if valid bundle exists, otherwise built-in zero-dependency Web Console
+    if _is_valid_react_dist(frontend_dist):
         dist_root = frontend_dist.resolve()
         assets_dir = frontend_dist / "assets"
         if assets_dir.exists():

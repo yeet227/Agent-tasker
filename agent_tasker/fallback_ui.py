@@ -400,7 +400,15 @@ _FALLBACK_HTML = """<!doctype html>
               chatBtn.className = "primary";
               chatBtn.textContent = "Chat";
               chatBtn.addEventListener("click", () => {
-                el("chat-model-select").value = item.name;
+                const chatSel = el("chat-model-select");
+                const hasOpt = Array.from(chatSel.options).some((o) => o.value === item.name);
+                if (!hasOpt) {
+                  const extra = document.createElement("option");
+                  extra.value = item.name;
+                  extra.textContent = item.name;
+                  chatSel.appendChild(extra);
+                }
+                chatSel.value = item.name;
                 switchTab("chat");
               });
               actions.appendChild(chatBtn);
@@ -426,7 +434,7 @@ _FALLBACK_HTML = """<!doctype html>
         const sizeInfo = p.total_mb > 0 ? (" (" + p.completed_mb + " / " + p.total_mb + " MB)") : "";
         el("pull-label").textContent = p.error
           ? ("Error: " + p.error)
-          : (step + (p.model || "model") + " — " + (p.status || "pulling") + sizeInfo);
+          : (step + (p.model || "model") + " - " + (p.status || "pulling") + sizeInfo);
         const pct = Number(p.percent || 0);
         el("pull-pct").textContent = pct.toFixed(1) + "%";
         el("pull-bar").style.width = Math.max(0, Math.min(100, pct)) + "%";
@@ -435,11 +443,13 @@ _FALLBACK_HTML = """<!doctype html>
       async function startPullModel(modelName) {
         showBanner("warn", "Starting download for " + modelName + "...");
         try {
-          await apiJson("/api/models/pull", {
+          const res = await apiJson("/api/models/pull", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ model_name: modelName, dry_run: false, background: true })
           });
+          state.pullProgress = (res && res.progress) || { active: true, model: modelName, status: "starting", percent: 0 };
+          renderPullProgress();
           await refreshPullStatus();
         } catch (err) {
           showBanner("err", "Failed to start pull: " + err.message);
@@ -465,12 +475,11 @@ _FALLBACK_HTML = """<!doctype html>
           const prevActive = state.pullProgress && state.pullProgress.active;
           state.pullProgress = await apiJson("/api/models/pull-status");
           renderPullProgress();
-          if (prevActive && !state.pullProgress.active) {
-            if (state.pullProgress.error) {
-              showBanner("err", "Model download error: " + state.pullProgress.error);
-            } else {
-              showBanner("ok", "Model download completed! Your local model is ready to chat.");
-            }
+          if (state.pullProgress && !state.pullProgress.active && state.pullProgress.error && prevActive) {
+            showBanner("err", "Model download error: " + state.pullProgress.error);
+            await refreshAll();
+          } else if (prevActive && !state.pullProgress.active) {
+            showBanner("ok", "Model download completed! Your local model is ready to chat.");
             await refreshAll();
           }
         } catch (_) {}
@@ -535,18 +544,28 @@ _FALLBACK_HTML = """<!doctype html>
                 appBtn.className = "primary";
                 appBtn.textContent = "Approve & Create Restore Point";
                 appBtn.addEventListener("click", async () => {
-                  await apiJson("/api/hitl/" + item.id + "/approve", { method: "POST" });
-                  await refreshAll();
+                  try {
+                    await apiJson("/api/hitl/" + item.id + "/approve", { method: "POST" });
+                    showBanner("ok", "Approved HITL mutation with Pre-Flight Restore Point.");
+                    await refreshAll();
+                  } catch (err) {
+                    showBanner("err", "Approve failed: " + err.message);
+                  }
                 });
                 const rejBtn = document.createElement("button");
                 rejBtn.textContent = "Reject";
                 rejBtn.addEventListener("click", async () => {
-                  await apiJson("/api/hitl/" + item.id + "/reject", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ reason: "Rejected from built-in console" })
-                  });
-                  await refreshAll();
+                  try {
+                    await apiJson("/api/hitl/" + item.id + "/reject", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ reason: "Rejected from built-in console" })
+                    });
+                    showBanner("warn", "Rejected HITL mutation.");
+                    await refreshAll();
+                  } catch (err) {
+                    showBanner("err", "Reject failed: " + err.message);
+                  }
                 });
                 btns.appendChild(appBtn);
                 btns.appendChild(rejBtn);
@@ -652,7 +671,7 @@ _FALLBACK_HTML = """<!doctype html>
       el("btn-auto-install").addEventListener("click", async () => {
         showBanner("warn", "Starting automated hardware-matched model pack download...");
         try {
-          await apiJson("/api/models/auto-install", {
+          const res = await apiJson("/api/models/auto-install", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -663,6 +682,8 @@ _FALLBACK_HTML = """<!doctype html>
               background: true
             })
           });
+          state.pullProgress = (res && res.progress) || { active: true, mode: "pack", status: "starting", percent: 0 };
+          renderPullProgress();
           await refreshPullStatus();
         } catch (err) {
           showBanner("err", "Auto-install failed to start: " + err.message);
